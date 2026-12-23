@@ -45,6 +45,16 @@ html, body {
   gap: 14px;
 }
 
+@media (max-height: 660px), (max-width: 920px) {
+  html, body {
+    overflow: auto;
+  }
+  .shell {
+    height: auto;
+    min-height: 100%;
+  }
+}
+
 /* Header */
 .topbar {
   display: flex;

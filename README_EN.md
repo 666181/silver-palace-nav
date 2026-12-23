@@ -30,10 +30,12 @@ Double-click **`白银之城导航.bat`**.
 - **Second PC Monitor**: Click **"在浏览器打开副屏地图"** to open the full map in your browser and drag it to your second display — no browser extension needed.
 - **Phone / Tablet over Wi-Fi**: Connect your phone to the same Wi-Fi, flip the **"手机 / 平板无线副屏"** toggle ON (allow *Private networks* if Windows Defender Firewall prompts on first use), and scan the QR code. On iOS Safari, tap *Share → Add to Home Screen*; if prompted for pairing inside the standalone Home Screen app, enter the 6-digit pairing code shown in the desktop window.
 
-### Step 3: Lock & Explore In-Game
-1. Press **`M`** once in-game to open the big map (~1 second auto-lock onto the golden player chevron).
-2. Close the big map and play normally — the golden arrow tracks your live position and facing from the top-left circular minimap.
-3. If your resolution/aspect ratio differs or you switch displays, click **"框选小地图"** (Select Minimap ROI) or switch the monitor dropdown in the top bar for instant hot-reload without restarting.
+### Step 3: Lock & Explore In-Game (Important for Multi-Monitor & Different Resolutions!)
+1. **Verify Game Monitor & Minimap Box First**:
+   - On multi-monitor setups, select the **display running the game** from the top-right **Monitor dropdown**.
+   - **Different Resolutions / Aspect Ratios / Windowed Mode (1080p, 1440p, 4K, 16:10 laptops, 21:9 ultrawide, or DPI scaling differences)**: Check the circular preview in the bottom-right **"实时小地图雷达" (Live Minimap Radar)** card. If the circle is not centered squarely on your in-game top-left circular minimap, click **"框选小地图" (Select Minimap ROI)** in the top bar, drag a tight box around the in-game circular minimap, and press `Enter` — it hot-reloads and saves automatically without restarting.
+2. **Press `M` Once to Lock**: Open the in-game big map once (~1 second auto-lock onto the golden player chevron).
+3. **Close & Explore**: Close the big map and play normally — the golden arrow tracks your live position/facing, and surface chests / stationary explore rewards auto-mark with 6 s Undo (falling back to conservative Confirm/Ignore whenever tracking is lost or ambiguous).
 
 ---
 

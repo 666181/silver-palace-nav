@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
 import threading
 import time
 from typing import Any
@@ -9,6 +11,31 @@ import mss
 import numpy as np
 
 from tracker.config import RoiRect, clamp_roi
+
+_DPI_INIT_LOCK = threading.Lock()
+_DPI_INITIALIZED = False
+
+
+def ensure_dpi_awareness() -> None:
+    """Enable Per-Monitor DPI Awareness V2 on Windows so mixed-DPI monitors report real pixels."""
+    global _DPI_INITIALIZED
+    if _DPI_INITIALIZED or sys.platform != "win32":
+        return
+    with _DPI_INIT_LOCK:
+        if _DPI_INITIALIZED:
+            return
+        try:
+            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                try:
+                    ctypes.windll.user32.SetProcessDPIAware()
+                except Exception:
+                    pass
+        _DPI_INITIALIZED = True
 
 
 class ScreenCapturer:
@@ -20,6 +47,7 @@ class ScreenCapturer:
     """
 
     def __init__(self, monitor_index: int = 1, backend: str = "auto") -> None:
+        ensure_dpi_awareness()
         self._local = threading.local()
         self._instances_lock = threading.Lock()
         self._instances: list[Any] = []
@@ -182,6 +210,7 @@ class ScreenCapturer:
 
 def list_monitors() -> list[dict[str, int]]:
     """Return 1-indexed list of physical monitor descriptors (index, left, top, width, height)."""
+    ensure_dpi_awareness()
     factory = getattr(mss, "MSS", mss.mss)
     with factory() as sct:
         out: list[dict[str, int]] = []

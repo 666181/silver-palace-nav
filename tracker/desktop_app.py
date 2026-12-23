@@ -40,13 +40,9 @@ ERR = "#f06d6d"
 
 
 def _enable_dpi_awareness() -> None:
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
+    from tracker.capture import ensure_dpi_awareness
+
+    ensure_dpi_awareness()
 
 
 class DesktopController:
@@ -761,6 +757,7 @@ def launch_modern_app_window(url: str, data_dir: Path) -> subprocess.Popen[Any] 
 
 
 def main() -> None:
+    _enable_dpi_awareness()
     parser = argparse.ArgumentParser(description="Silver Palace Unified Desktop Navigator")
     parser.add_argument("--config", type=Path, default=Path("config.json"))
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
