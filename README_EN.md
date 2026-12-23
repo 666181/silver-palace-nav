@@ -1,0 +1,49 @@
+# Silver Palace Navigator (PC Secondary Monitor + Wireless Phone Companion)
+
+[简体中文](README.md) | **English**
+
+![Showcase Overview](docs/showcase.png)
+
+A **pure computer-vision (CV)** companion GPS navigator for *Silver Palace* (`《白银之城》`) designed to pair with the open-source interactive map **[Gucia Library](https://gucia-library.pages.dev/)**. Zero memory reading, zero DLL injection, zero in-game overlay, zero input automation.
+
+Just double-click a single launcher (**`白银之城导航.bat`**) to open the unified dark-gold desktop control center and choose how you want to view your live map:
+
+- **🖥️ PC Browser Secondary Monitor (Zero Extension Required)**: Transparently caches and hosts the **100% complete, unaltered Gucia Library web app** (preserving every original marker icon, AI route planner, underground sewer view, settings, and original author support links) while non-intrusively injecting a live golden player arrow, segmented movement trail, smooth auto-follow, and one-click Region Batch Mark + Undo.
+- **📱 Wireless Phone / Tablet Secondary Monitor (iOS & Android PWA)**: No second physical monitor? Flip one toggle switch to hot-bind your LAN IP and display a high-res QR code + 6-digit pairing code. Scan on any phone or iPad on the same Wi-Fi to get the exact same full map with live tracking (supports *Add to Home Screen* fullscreen PWA mode).
+- **🔄 Automatic Upstream Sync (`ETag`)**: Silently checks `gucia-library.pages.dev` via conditional `If-None-Match` (`ETag`) requests on launch and on demand — whenever the map author adds new chests, fixes markers, or updates artwork, your local cache updates automatically without losing your progress (with seamless offline cache fallback).
+- **💾 Unified Progress & Lossless Gucia JSON Interop**: PC and phone views sync live over WebSocket against `data/progress.json`. Import (Merge or Replace) and export `region-blocks-v1` JSON files directly inside the desktop app with 100% lossless preservation of indoor/sewer IDs and custom notes.
+- **Chrome/Edge Extension Compatible**: Still prefer opening `https://gucia-library.pages.dev/` directly? The original `extension/` MV3 bridge remains fully compatible.
+
+---
+
+## Quick Start (3 Steps)
+
+> Download the ready-to-run package `silver-palace-nav-v1.2.0.zip` from the **[Releases page](https://github.com/666181/silver-palace-nav/releases/latest)** and extract it.
+
+### Step 1: Launch the App
+Double-click **`白银之城导航.bat`**.
+- Requires Windows 10/11 and **Python 3.10+** (check *Add Python to PATH* during installation).
+- On first run, it automatically creates `.venv`, installs dependencies, and opens the standalone dark-gold desktop control center (closing the window cleanly stops the background engine).
+
+### Step 2: Pick Your Display Mode (or Use Both Together)
+- **Second PC Monitor**: Click **"在浏览器打开副屏地图"** to open the full map in your browser and drag it to your second display — no browser extension needed.
+- **Phone / Tablet over Wi-Fi**: Connect your phone to the same Wi-Fi, flip the **"手机 / 平板无线副屏"** toggle ON (allow *Private networks* if Windows Defender Firewall prompts on first use), and scan the QR code. On iOS Safari, tap *Share → Add to Home Screen*; if prompted for pairing inside the standalone Home Screen app, enter the 6-digit pairing code shown in the desktop window.
+
+### Step 3: Lock & Explore In-Game
+1. Press **`M`** once in-game to open the big map (~1 second auto-lock onto the golden player chevron).
+2. Close the big map and play normally — the golden arrow tracks your live position and facing from the top-left circular minimap.
+3. If your resolution/aspect ratio differs or you switch displays, click **"框选小地图"** (Select Minimap ROI) or switch the monitor dropdown in the top bar for instant hot-reload without restarting.
+
+---
+
+## Safety & LAN Security Boundaries
+- **Pure Visual Screen Capture Only**: Uses Windows' standard **WinRT Windows Graphics Capture (WGC)** API (the same OS interface used by OBS Studio) with `mss` fallback. **Zero memory reading/writing, zero DLL injection, zero DirectX/UE5 hooks, zero global keyboard hooks, zero in-game overlay, zero automated input.**
+- **Loopback-Only by Default**: Starts listening strictly on `127.0.0.1:18765`. LAN binding is strictly opt-in via the phone toggle and protected by a two-tier credential model (persisted 16-char URL-safe `lan_token` set as an `HttpOnly` cookie + per-enable ephemeral 6-digit `pair_code` with per-IP brute-force lockout and global rotation).
+- **Least-Privilege LAN Boundary**: Authenticated LAN devices can view, toggle markers, batch-mark/undo, export backups, and trigger relock/pause. Destructive or config-mutating actions (`import`, `clear`, `recalibrate_scale`, token rotation, upstream refresh, and desktop UI routes) are strictly restricted to loopback (`127.0.0.1`).
+
+---
+
+## Attribution & Disclaimer
+- Map artwork (`map.webp`), marker database (`data.js`), icons, route planner, and base web interface belong to the open-source community project **[Gucia Library · 五号 Hyperlayer](https://github.com/Mercynuonuo/gucia-library-map)** (live site: https://gucia-library.pages.dev/ , licensed under **MulanPSL-1.0**).
+- **Zero Gucia Library assets are bundled** in this repository or its Release archives. Assets are fetched directly from upstream on the user's machine at runtime, cached locally with `ETag` revalidation, and displayed with 100% of the original interface, credits, and author support links intact.
+- **Disclaimer**: This is an unofficial, free, open-source community companion tool (MIT License) with **no affiliation with or endorsement from Gucia Library or the game's developers**, and must never be sold commercially. If the Gucia Library author has any concerns regarding local caching/proxying, please open an issue and we will promptly adjust or remove it.
