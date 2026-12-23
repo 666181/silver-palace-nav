@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import math
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+
+from tracker.config import AppConfig, px_to_leaflet
+
+
+@dataclass(frozen=True)
+class PoseMessage:
+    state: str
+    x: float
+    y: float
+    lat: float
+    lng: float
+    heading: float
+    confidence: float
+    mode: str
+    timestamp: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "pose",
+            "state": self.state,
+            "x": round(self.x, 2),
+            "y": round(self.y, 2),
+            "lat": round(self.lat, 2),
+            "lng": round(self.lng, 2),
+            "heading": round(self.heading, 1),
+            "confidence": round(self.confidence, 3),
+            "mode": self.mode,
+            "timestamp": self.timestamp,
+        }
+
+
+def _smooth_angle_deg(prev_deg: float, new_deg: float, alpha: float) -> float:
+    p_rad = math.radians(prev_deg)
+    n_rad = math.radians(new_deg)
+    x = (1.0 - alpha) * math.cos(p_rad) + alpha * math.cos(n_rad)
+    y = (1.0 - alpha) * math.sin(p_rad) + alpha * math.sin(n_rad)
+    return float(math.degrees(math.atan2(y, x)) % 360.0)
+
+
+def _gray_thumb(bgr: np.ndarray, size: tuple[int, int]) -> np.ndarray | None:
+    if bgr is None or bgr.size == 0 or bgr.shape[0] < 4 or bgr.shape[1] < 4:
+        return None
+    small = cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+
+class NavStateMachine:
+    """Thread-safe two-stage localization state machine: Big-Map Lock -> Calibrate -> Local Track."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        bigmap_matcher: Any,
+        minimap_tracker: Any,
+        on_scale_calibrated: Callable[[float, str], None] | None = None,
+    ) -> None:
+        self._cfg = config
+        self._big = bigmap_matcher
+        self._mini = minimap_tracker
+        self._on_scale_calibrated = on_scale_calibrated
+        self._lock = threading.RLock()
+
+        self._state: str = "idle"
+        self._state_before_pause: str = "idle"
+        self._pre_lock_state: str = "idle"
+        self._pre_lock_xy: tuple[float, float] = (3072.0, 2048.0)
+
+        self._x: float = 3072.0
+        self._y: float = 2048.0
+        self._heading: float = 0.0
+        self._has_heading: bool = False
+        self._confidence: float = 0.0
+        self._mode: str = config.minimap_mode
+        self._scale: float | None = config.minimap_scale
+
+        # Big-map lock confirmation buffer
+        self._candidate_xy: tuple[float, float] | None = None
+        self._lock_confirmed: bool = False
+        self._manual_bigmap_requested: bool = False
+        self._bigmap_holding: bool = False
+
+        # CPU-saving frame-change thumbnails
+        self._last_mini_thumb: np.ndarray | None = None
+        self._last_failed_big_thumb: np.ndarray | None = None
+
+        # Consecutive miss counter
+        self._miss_count: int = 0
+        self._last_pose: PoseMessage = self._make_pose(0)
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            return self._state
+
+    @property
+    def last_pose(self) -> PoseMessage:
+        with self._lock:
+            return self._last_pose
+
+    @property
+    def scale(self) -> float | None:
+        with self._lock:
+            return self._scale
+
+    def wants_bigmap_frame(self, elapsed_since_last_big: float) -> bool:
+        """Decide whether a full-screen big-map grab is needed now (avoids SIFT during healthy tracking)."""
+        with self._lock:
+            if self._state == "paused":
+                return False
+            if self._manual_bigmap_requested:
+                return elapsed_since_last_big >= 0.35
+            if self._state == "locking":
+                return elapsed_since_last_big >= 0.45
+            if self._state == "tracking":
+                # Zero full-screen grabs while minimap tracks cleanly; check immediately once minimap drops.
+                if self._bigmap_holding:
+                    return elapsed_since_last_big >= 0.65
+                if self._miss_count >= 1:
+                    return elapsed_since_last_big >= 0.35
+                return False
+            # idle / lost / calibrating: calm 1.2s polling
+            return elapsed_since_last_big >= 1.20
+
+    def force_locked_for_test(self, x: float, y: float, heading: float = 0.0) -> None:
+        """Helper for deterministic state-machine tests starting in TRACKING."""
+        with self._lock:
+            self._state = "tracking"
+            self._x = float(x)
+            self._y = float(y)
+            self._heading = float(heading)
+            self._has_heading = True
+            self._confidence = 0.9
+            self._miss_count = 0
+            self._bigmap_holding = False
+            self._last_mini_thumb = None
+            self._last_pose = self._make_pose(0)
+
+    def _make_pose(self, now_ms: int) -> PoseMessage:
+        lat, lng = px_to_leaflet(self._x, self._y)
+        pose = PoseMessage(
+            state=self._state,
+            x=self._x,
+            y=self._y,
+            lat=lat,
+            lng=lng,
+            heading=self._heading,
+            confidence=self._confidence,
+            mode=self._mode,
+            timestamp=now_ms,
+        )
+        self._last_pose = pose
+        return pose
+
+    def handle_command(self, action: str) -> None:
+        with self._lock:
+            if action == "toggle_pause":
+                if self._state == "paused":
+                    self._state = self._state_before_pause
+                    self._miss_count = 0
+                    self._last_mini_thumb = None
+                else:
+                    self._state_before_pause = self._state
+                    self._state = "paused"
+                self._make_pose(self._last_pose.timestamp)
+            elif action == "lock_bigmap":
+                self._manual_bigmap_requested = True
+                self._candidate_xy = None
+                self._lock_confirmed = False
+                self._bigmap_holding = False
+                self._last_failed_big_thumb = None
+                self._state = "idle"
+                self._make_pose(self._last_pose.timestamp)
+            elif action == "recalibrate_scale":
+                self._scale = None
+                self._last_mini_thumb = None
+                if self._state == "tracking":
+                    self._state = "calibrating"
+                self._make_pose(self._last_pose.timestamp)
+
+    def _call_calibrate(self, minimap_bgr: np.ndarray) -> Any:
+        try:
+            return self._mini.calibrate(
+                minimap_bgr, self._x, self._y, mode=self._mode, hint_heading=self._heading
+            )
+        except TypeError:
+            return self._mini.calibrate(minimap_bgr, self._x, self._y)
+
+    def _try_calibrate_and_track(self, minimap_bgr: np.ndarray) -> None:
+        cal = self._call_calibrate(minimap_bgr)
+        if cal is not None and cal.success:
+            self._scale = cal.scale
+            self._mode = cal.mode
+            self._x = cal.map_x
+            self._y = cal.map_y
+            if getattr(cal, "heading_deg", None) is not None:
+                self._heading = cal.heading_deg
+                self._has_heading = True
+            self._confidence = cal.confidence
+            self._miss_count = 0
+            self._bigmap_holding = False
+            self._last_mini_thumb = None
+            self._state = "tracking"
+            if self._on_scale_calibrated:
+                self._on_scale_calibrated(cal.scale, cal.mode)
+            return
+
+        if self._scale is not None:
+            res = self._mini.track(
+                minimap_bgr,
+                self._x,
+                self._y,
+                scale=self._scale,
+                mode=self._mode,
+                prev_heading=self._heading,
+            )
+            if res.valid:
+                self._x = res.map_x
+                self._y = res.map_y
+                if res.heading_deg is not None:
+                    self._heading = res.heading_deg
+                    self._has_heading = True
+                self._confidence = res.confidence
+                self._miss_count = 0
+                self._bigmap_holding = False
+                self._last_mini_thumb = None
+                self._state = "tracking"
+                return
+
+        self._state = "calibrating"
+        self._confidence = cal.confidence if cal is not None else 0.0
+
+    def step(
+        self,
+        full_frame_bgr: np.ndarray | None,
+        minimap_bgr: np.ndarray | None,
+        now_ms: int,
+    ) -> PoseMessage:
+        with self._lock:
+            if self._state == "paused":
+                return self._make_pose(now_ms)
+
+            # 1. Check big map when full_frame_bgr is provided.
+            if full_frame_bgr is not None:
+                skip_sift = False
+                big_thumb: np.ndarray | None = None
+                if self._state in ("idle", "lost") and not self._manual_bigmap_requested:
+                    big_thumb = _gray_thumb(full_frame_bgr, (160, 90))
+                    if (
+                        big_thumb is not None
+                        and self._last_failed_big_thumb is not None
+                        and float(np.mean(cv2.absdiff(big_thumb, self._last_failed_big_thumb))) < 1.8
+                    ):
+                        skip_sift = True
+
+                if not skip_sift:
+                    allow_fallback = (
+                        self._state in ("idle", "lost", "locking") or self._manual_bigmap_requested
+                    )
+                    bm = self._big.match_frame(full_frame_bgr, allow_center_fallback=allow_fallback)
+
+                    if bm.matched:
+                        self._last_failed_big_thumb = None
+                        self._bigmap_holding = False
+                        self._confidence = min(1.0, bm.inliers / 80.0)
+                        if self._state != "locking":
+                            self._pre_lock_state = self._state
+                            self._pre_lock_xy = (self._x, self._y)
+
+                        if self._candidate_xy is not None:
+                            dist = math.hypot(bm.map_x - self._candidate_xy[0], bm.map_y - self._candidate_xy[1])
+                            if dist < 25.0:
+                                self._x = (bm.map_x + self._candidate_xy[0]) * 0.5
+                                self._y = (bm.map_y + self._candidate_xy[1]) * 0.5
+                                self._lock_confirmed = True
+                                self._manual_bigmap_requested = False
+                                self._miss_count = 0
+                            else:
+                                self._candidate_xy = (bm.map_x, bm.map_y)
+                                self._lock_confirmed = False
+                        else:
+                            self._candidate_xy = (bm.map_x, bm.map_y)
+                            if self._pre_lock_state == "idle":
+                                self._x = bm.map_x
+                                self._y = bm.map_y
+                            self._lock_confirmed = False
+                        self._state = "locking"
+                        return self._make_pose(now_ms)
+
+                    # Big map is visibly open and panned away (no player icon) while tracking:
+                    if getattr(bm, "bigmap_visible", False) and self._state == "tracking":
+                        self._bigmap_holding = True
+                        self._miss_count = 0
+                        return self._make_pose(now_ms)
+
+                    self._bigmap_holding = False
+                    if self._state in ("idle", "lost") and big_thumb is not None:
+                        self._last_failed_big_thumb = big_thumb
+
+                    # Big map closed while in locking state.
+                    if self._state == "locking":
+                        if self._lock_confirmed and minimap_bgr is not None:
+                            self._candidate_xy = None
+                            self._lock_confirmed = False
+                            self._try_calibrate_and_track(minimap_bgr)
+                            return self._make_pose(now_ms)
+                        self._candidate_xy = None
+                        self._lock_confirmed = False
+                        self._state = self._pre_lock_state
+                        self._x, self._y = self._pre_lock_xy
+                        return self._make_pose(now_ms)
+
+            # 2. If waiting for minimap calibration after lock.
+            if self._state == "calibrating":
+                if minimap_bgr is not None:
+                    self._try_calibrate_and_track(minimap_bgr)
+                return self._make_pose(now_ms)
+
+            # 3. Local minimap tracking (also supports passive recovery from LOST outdoors).
+            if self._state in ("tracking", "lost") and minimap_bgr is not None and self._scale is not None:
+                # Skip template matching when player is stationary (identical minimap crop).
+                mini_thumb = _gray_thumb(minimap_bgr, (48, 48)) if self._state == "tracking" else None
+                if (
+                    self._state == "tracking"
+                    and self._miss_count == 0
+                    and mini_thumb is not None
+                    and self._last_mini_thumb is not None
+                    and float(np.mean(cv2.absdiff(mini_thumb, self._last_mini_thumb))) < 1.8
+                ):
+                    return self._make_pose(now_ms)
+
+                res = self._mini.track(
+                    minimap_bgr,
+                    self._x,
+                    self._y,
+                    scale=self._scale,
+                    mode=self._mode,
+                    prev_heading=self._heading,
+                )
+                if res.valid:
+                    jump = math.hypot(res.map_x - self._x, res.map_y - self._y)
+                    if jump > self._cfg.max_jump_px:
+                        self._confidence = 0.0
+                        self._last_mini_thumb = None
+                        self._miss_count += 1
+                        if self._miss_count >= 5:
+                            self._state = "lost"
+                        return self._make_pose(now_ms)
+
+                    prev_x, prev_y = self._x, self._y
+                    alpha = self._cfg.ema_alpha
+                    if self._state == "lost":
+                        self._x = res.map_x
+                        self._y = res.map_y
+                        self._state = "tracking"
+                    else:
+                        self._x = (1.0 - alpha) * self._x + alpha * res.map_x
+                        self._y = (1.0 - alpha) * self._y + alpha * res.map_y
+
+                    if res.heading_deg is not None:
+                        if not self._has_heading:
+                            self._heading = res.heading_deg
+                            self._has_heading = True
+                        else:
+                            self._heading = _smooth_angle_deg(self._heading, res.heading_deg, alpha=0.5)
+                    elif jump >= 4.0:
+                        move_deg = math.degrees(math.atan2(res.map_x - prev_x, -(res.map_y - prev_y))) % 360.0
+                        if not self._has_heading:
+                            self._heading = move_deg
+                            self._has_heading = True
+                        else:
+                            self._heading = _smooth_angle_deg(self._heading, move_deg, alpha=0.4)
+
+                    self._confidence = res.confidence
+                    self._miss_count = 0
+                    self._last_mini_thumb = mini_thumb
+                    return self._make_pose(now_ms)
+
+                self._confidence = res.confidence
+                self._last_mini_thumb = None
+                self._miss_count += 1
+                if self._miss_count >= 5:
+                    self._state = "lost"
+                return self._make_pose(now_ms)
+
+            return self._make_pose(now_ms)

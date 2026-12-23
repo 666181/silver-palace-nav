@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>白银之城 · 手机无线副屏扫码配对</title>
+  <style>
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:#0d111a; color:#eef1f7; font-family:"Microsoft YaHei UI",sans-serif; padding:20px; box-sizing:border-box; }
+    .card { width:min(440px,100%); background:#151b28; border:1px solid rgba(226,195,125,0.45); border-radius:16px; padding:24px; text-align:center; box-shadow:0 16px 40px rgba(0,0,0,0.55); }
+    h1 { margin:0 0 8px; font-size:20px; color:#f6dc96; }
+    p { margin:6px 0; font-size:13px; color:#9aa6be; }
+    .qr-box { display:inline-block; margin:16px auto; padding:12px; background:#f7f4eb; border-radius:12px; }
+    .code { font-size:28px; font-weight:800; letter-spacing:6px; color:#f6dc96; margin:10px 0; }
+    .url { word-break:break-all; font-size:12px; color:#cbd5e8; background:#0f1420; padding:8px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.1); }
+    .row { margin-top:14px; display:flex; gap:8px; justify-content:center; }
+    select, button { padding:8px 12px; border-radius:8px; border:1px solid rgba(226,195,125,0.35); background:#1c2436; color:#eef1f7; font-size:13px; cursor:pointer; }
+    button.gold { background:linear-gradient(135deg,#d7b25f,#f0d488); color:#16120a; border:none; font-weight:700; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>📱 手机无线副屏扫码配对</h1>
+    <p>手机与电脑连接同一 Wi-Fi，扫码即可打开全屏导航地图（支持添加到主屏幕）</p>
+    <div class="qr-box">{{QR_SVG}}</div>
+    <p>iOS 添加主屏幕后手动配对码：</p>
+    <div class="code">{{PAIR_CODE}}</div>
+    <div class="url" id="pair-url">{{PAIR_URL}}</div>
+    <div class="row">
+      <select id="ip-sel"></select>
+      <button id="btn-copy" class="gold" type="button">复制链接</button>
+      <button id="btn-rotate" type="button">刷新令牌</button>
+    </div>
+  </div>
+  <script>
+    const ips = {{IP_OPTIONS_JSON}};
+    const cur = "{{SELECTED_IP}}";
+    const sel = document.getElementById("ip-sel");
+    ips.forEach((ip) => {
+      const opt = document.createElement("option");
+      opt.value = ip;
+      opt.textContent = ip;
+      if (ip === cur) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.onchange = () => {
+      window.location.href = "/qr?ip=" + encodeURIComponent(sel.value);
+    };
+    document.getElementById("btn-copy").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(document.getElementById("pair-url").textContent);
+        alert("已复制局域网配对链接");
+      } catch (_e) {}
+    };
+    document.getElementById("btn-rotate").onclick = async () => {
+      const r = await fetch("/api/lan/rotate", { method: "POST" });
+      if (r.ok) window.location.reload();
+    };
+  </script>
+</body>
+</html>

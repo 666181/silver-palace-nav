@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>白银之城导航 · 本地调试面板</title>
+  <style>
+    :root { --bg: #111622; --panel: #1a2234; --border: #3a465f; --gold: #e4c772; --text: #eef1f7; --muted: #98a4bc; }
+    body { margin: 0; font-family: "Microsoft YaHei", system-ui, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
+    .wrap { max-width: 720px; margin: 0 auto; display: grid; gap: 16px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    h1 { margin: 0 0 8px; font-size: 18px; color: var(--gold); }
+    .row { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+    img { width: 180px; height: 180px; border-radius: 10px; border: 1px solid var(--gold); background: #000; object-fit: contain; }
+    .kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px 12px; font-size: 14px; }
+    .k { color: var(--muted); }
+    .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 600; font-size: 13px; background: #27324a; color: var(--gold); }
+    .btns { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+    button { background: #25304a; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; cursor: pointer; font-size: 13px; }
+    button:hover { border-color: var(--gold); color: var(--gold); }
+    .tip { font-size: 13px; color: var(--muted); line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>白银之城副屏导航 · 本地调试面板</h1>
+      <div class="tip">如果左侧小地图预览画面里没有对准游戏左上角的圆形小地图（淡青色内外环应刚好套在罗盘内侧和金色箭头外侧），请先关闭本服务并运行 <code>框选小地图.bat</code>。</div>
+    </div>
+    <div class="card row">
+      <img id="preview" src="/api/frame.jpg" alt="小地图实时抓图" />
+      <div style="flex:1; min-width: 240px;">
+        <div class="kv">
+          <div class="k">当前状态</div><div><span id="state" class="badge">连接中...</span></div>
+          <div class="k">底图像素 (x, y)</div><div id="xy">-</div>
+          <div class="k">网页坐标 (lng, lat)</div><div id="latlng">-</div>
+          <div class="k">朝向角度</div><div id="heading">-</div>
+          <div class="k">匹配置信度</div><div id="conf">-</div>
+          <div class="k">小地图比例</div><div id="scale">-</div>
+          <div class="k">已连扩展数</div><div id="clients">0</div>
+        </div>
+        <div class="btns">
+          <button onclick="sendCmd('lock_bigmap')">大地图重锁</button>
+          <button onclick="sendCmd('toggle_pause')">暂停 / 继续</button>
+          <button onclick="sendCmd('recalibrate_scale')">重新标定比例</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const STATE_TEXT = {
+      idle: "等待开一次大地图 (M) 锁点",
+      locking: "正在识别游戏大地图...",
+      calibrating: "正在标定小地图比例...",
+      tracking: "已锁定 · 实时跟跑中",
+      lost: "已暂停（室内/菜单/遮挡）",
+      paused: "已手动暂停"
+    };
+    async function sendCmd(action) {
+      await fetch("/api/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+    }
+    async function poll() {
+      try {
+        const r = await fetch("/api/state");
+        const d = await r.json();
+        document.getElementById("state").textContent = STATE_TEXT[d.state] || d.state;
+        document.getElementById("xy").textContent = `${d.x}, ${d.y}`;
+        document.getElementById("latlng").textContent = `${d.lng} · ${d.lat}`;
+        document.getElementById("heading").textContent = `${d.heading}° (${d.mode})`;
+        document.getElementById("conf").textContent = `${(d.confidence * 100).toFixed(1)}%`;
+        document.getElementById("scale").textContent = d.scale ?? "待标定";
+        document.getElementById("clients").textContent = d.clients ?? 0;
+        document.getElementById("preview").src = `/api/frame.jpg?t=${Date.now()}`;
+      } catch (e) {
+        document.getElementById("state").textContent = "未连接本地服务";
+      }
+    }
+    poll();
+    setInterval(poll, 500);
+  </script>
+</body>
+</html>

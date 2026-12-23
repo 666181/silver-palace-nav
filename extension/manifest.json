@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "白银之城 · 副屏实时导航",
+  "version": "1.1.0",
+  "description": "配合本地纯视觉识别服务，在 gucia-library.pages.dev 地图上实时跟随角色位置与朝向，并支持区域按类型一键批量标注进度（零内存读取、零游戏注入）。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gucia-library.pages.dev/*"],
+      "js": ["nav_core.js", "batch_core.js", "page_hook.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://gucia-library.pages.dev/*"],
+      "js": ["nav_core.js", "batch_core.js", "content_bridge.js"],
+      "css": ["hud.css"],
+      "world": "ISOLATED",
+      "run_at": "document_end"
+    }
+  ]
+}
