@@ -268,6 +268,132 @@
     }
   });
 
+  // 4. Non-intrusive Auto-Mark Chest toast (supports instant Undo & conservative Confirm on PC + Phone!)
+  let autoToastEl = null;
+  let autoToastTimer = null;
+
+  function ensureAutoToast() {
+    if (autoToastEl) return autoToastEl;
+    const el = document.createElement("div");
+    el.id = "sp-nav-automark-toast";
+    el.style.cssText = [
+      "position:fixed",
+      "left:50%",
+      "bottom:74px",
+      "transform:translateX(-50%)",
+      "z-index:2147483640",
+      "display:none",
+      "align-items:center",
+      "gap:10px",
+      "max-width:min(92vw,520px)",
+      "padding:10px 14px",
+      "border-radius:12px",
+      "background:rgba(12,17,28,0.95)",
+      "border:1px solid rgba(232,196,118,0.65)",
+      "box-shadow:0 10px 30px rgba(0,0,0,0.55)",
+      "color:#f4e6c2",
+      "font-size:13px",
+      "font-family:'Microsoft YaHei',system-ui,sans-serif",
+      "backdrop-filter:blur(8px)",
+    ].join(";");
+    document.documentElement.appendChild(el);
+    autoToastEl = el;
+    return el;
+  }
+
+  function hideAutoToast() {
+    clearTimeout(autoToastTimer);
+    if (autoToastEl) autoToastEl.style.display = "none";
+  }
+
+  function makeToastBtn(label, primary, onClick) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.style.cssText = [
+      "border-radius:8px",
+      "padding:4px 10px",
+      "font-size:12px",
+      "font-weight:700",
+      "cursor:pointer",
+      "flex-shrink:0",
+      primary
+        ? "background:linear-gradient(135deg,#d8af5b,#f4dc98);color:#171208;border:none;"
+        : "background:rgba(255,255,255,0.08);color:#e6eaf2;border:1px solid rgba(255,255,255,0.22);",
+    ].join(";");
+    b.onclick = onClick;
+    return b;
+  }
+
+  function renderAutoMarkEvent(msg) {
+    if (!msg || !msg.mode) return;
+    if (msg.mode === "dismissed") {
+      hideAutoToast();
+      return;
+    }
+    const el = ensureAutoToast();
+    el.innerHTML = "";
+    clearTimeout(autoToastTimer);
+
+    const textWrap = document.createElement("span");
+    textWrap.style.cssText = "line-height:1.4;";
+    const label = msg.region ? `${msg.name || "点位"}（${msg.region}）` : (msg.name || "点位");
+
+    if (msg.mode === "auto") {
+      textWrap.textContent = `✓ 已自动标点：${label}`;
+      el.appendChild(textWrap);
+      el.appendChild(
+        makeToastBtn("撤销", false, async () => {
+          try {
+            await fetch("/api/auto-mark/undo", { method: "POST" });
+          } catch (_e) {}
+          hideAutoToast();
+        })
+      );
+      el.style.display = "flex";
+      autoToastTimer = setTimeout(hideAutoToast, 6000);
+    } else if (msg.mode === "confirm") {
+      const reason = msg.reason ? `（${msg.reason}）` : "";
+      textWrap.textContent = `检测到奖励：是否标记「${label}」？${reason}`;
+      el.appendChild(textWrap);
+      el.appendChild(
+        makeToastBtn("确认已清", true, async () => {
+          try {
+            await fetch("/api/auto-mark/confirm", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ marker_id: msg.marker_id || "" }),
+            });
+          } catch (_e) {}
+          hideAutoToast();
+        })
+      );
+      el.appendChild(
+        makeToastBtn("忽略", false, async () => {
+          try {
+            await fetch("/api/auto-mark/dismiss", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ marker_id: msg.marker_id || "" }),
+            });
+          } catch (_e) {}
+          hideAutoToast();
+        })
+      );
+      el.style.display = "flex";
+      autoToastTimer = setTimeout(hideAutoToast, 12000);
+    } else if (msg.mode === "undone") {
+      textWrap.textContent = `已撤销自动标点：${msg.name || "点位"}`;
+      el.appendChild(textWrap);
+      el.style.display = "flex";
+      autoToastTimer = setTimeout(hideAutoToast, 3000);
+    }
+  }
+
+  window.addEventListener("sp-nav:auto-mark", (ev) => {
+    renderAutoMarkEvent(ev && ev.detail);
+  });
+
   if (document.readyState === "complete") {
     setTimeout(() => initProgressSync(0), 250);
   } else {

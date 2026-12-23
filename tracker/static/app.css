@@ -681,3 +681,51 @@ select.select-pill:hover {
   margin-bottom: 14px;
   user-select: text;
 }
+
+/* Auto-Mark Chest row inside Radar Card */
+.automark-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+}
+.automark-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.automark-sub {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.automark-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.automark-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(228, 193, 115, 0.12);
+  border: 1px solid var(--border-strong);
+  font-size: 11.5px;
+  color: var(--gold-bright);
+}
+.automark-confirm-btns {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}

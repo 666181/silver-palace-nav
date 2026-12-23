@@ -21,7 +21,7 @@
         <div>
           <div class="brand-title-row">
             <span class="brand-title">白银之城 · 副屏导航</span>
-            <span class="ver-pill">v1.2</span>
+            <span class="ver-pill">v1.3</span>
           </div>
           <div class="status-line">
             <span id="st-dot" class="dot"></span>
@@ -158,6 +158,25 @@
             <div class="radar-stats">
               <div class="stat-item"><span class="stat-k">已连电脑副屏</span><span id="stat-lb" class="stat-v">0 台</span></div>
               <div class="stat-item"><span class="stat-k">已连手机副屏</span><span id="stat-lan" class="stat-v">0 台</span></div>
+              <div class="automark-row">
+                <div class="automark-info">
+                  <span class="stat-k">开箱/清怪自动标点</span>
+                  <span id="automark-sub" class="automark-sub">识别到奖励自动勾选（宝箱与探索）</span>
+                </div>
+                <div class="automark-ctrl">
+                  <button id="btn-automark-undo" class="btn btn-sm" type="button" style="display:none;">撤销</button>
+                  <label class="switch-wrap" id="automark-toggle-wrap" title="开启或关闭纯视觉开箱与清怪探索自动标点">
+                    <span id="automark-switch" class="switch on"></span>
+                  </label>
+                </div>
+              </div>
+              <div id="automark-confirm" class="automark-confirm" style="display:none;">
+                <span id="automark-confirm-text"></span>
+                <div class="automark-confirm-btns">
+                  <button id="btn-automark-yes" class="btn btn-sm btn-gold" type="button">确认已清</button>
+                  <button id="btn-automark-no" class="btn btn-sm" type="button">忽略</button>
+                </div>
+              </div>
               <div class="mini-guide">进入游戏按一次 <b>M</b> 打开大地图锁点，关闭大地图即可跟跑。若雷达圆框偏移请点右上「框选小地图」。</div>
             </div>
           </div>

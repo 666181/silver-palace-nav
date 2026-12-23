@@ -148,6 +148,21 @@ class ScreenCapturer:
         mini_img = full_img[safe.y : safe.y + safe.height, safe.x : safe.x + safe.width].copy()
         return (full_img, mini_img)
 
+    def grab_mini_and_loot(self, mini_roi: RoiRect, loot_roi: RoiRect) -> tuple[np.ndarray, np.ndarray, int]:
+        """Grab minimap ROI and right-side loot ROI in a single WinRT capture (or two mss regions)."""
+        mon_w, mon_h = self.monitor_size()
+        if self._cam is not None:
+            full_img = self.grab_full()
+            fh, fw = full_img.shape[:2]
+            s_mini = clamp_roi(mini_roi, fw, fh)
+            s_loot = clamp_roi(loot_roi, fw, fh)
+            mini_img = full_img[s_mini.y : s_mini.y + s_mini.height, s_mini.x : s_mini.x + s_mini.width].copy()
+            loot_img = full_img[s_loot.y : s_loot.y + s_loot.height, s_loot.x : s_loot.x + s_loot.width].copy()
+            return (mini_img, loot_img, fh)
+        mini_img = self.grab_roi(mini_roi)
+        loot_img = self.grab_roi(loot_roi)
+        return (mini_img, loot_img, mon_h)
+
     def close(self) -> None:
         if self._cam is not None:
             with self._cam_lock:

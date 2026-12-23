@@ -4,6 +4,7 @@
   const $ = (id) => document.getElementById(id);
 
   let lastLanState = { enabled: false, lan_ip: null, pair_url: "", pair_code: "" };
+  let lastAutoMark = { enabled: true, ready: true, count: 0, can_undo: false, last_event: null, pending_confirm: null };
   let lastQrUrl = "";
   let monitorsPopulated = false;
   let ipsPopulated = false;
@@ -85,6 +86,35 @@
     $("stat-lb").textContent = `${st.clients_loopback || 0} 台`;
     $("stat-lan").textContent = `${st.clients_lan || 0} 台`;
     $("radar-scale").textContent = st.scale ? `比例 ${st.scale}x` : "待自动标定";
+
+    // Auto-mark chest status
+    const am = st.auto_mark || { enabled: true, ready: true, count: 0, can_undo: false, last_event: null, pending_confirm: null };
+    lastAutoMark = am;
+    if ($("automark-switch")) {
+      $("automark-switch").classList.toggle("on", Boolean(am.enabled));
+    }
+    if ($("automark-sub")) {
+      if (!am.enabled) {
+        $("automark-sub").textContent = "已关闭（仅手动或批量标注）";
+      } else if (am.last_event && am.last_event.name) {
+        $("automark-sub").textContent = `本次已标 ${am.count} 个 · 最近：${am.last_event.name}`;
+      } else {
+        $("automark-sub").textContent = "开启中 · 丢锁或不确定时会先弹窗询问";
+      }
+    }
+    if ($("btn-automark-undo")) {
+      $("btn-automark-undo").style.display = am.can_undo ? "inline-flex" : "none";
+    }
+    if ($("automark-confirm")) {
+      const pc = am.pending_confirm;
+      if (pc && pc.marker_id) {
+        const lbl = pc.region ? `${pc.name || "点位"}（${pc.region}）` : (pc.name || "点位");
+        $("automark-confirm-text").textContent = `检测到奖励：是否标记「${lbl}」？（${pc.reason || "请确认"}）`;
+        $("automark-confirm").style.display = "flex";
+      } else {
+        $("automark-confirm").style.display = "none";
+      }
+    }
 
     // Monitors dropdown
     if (!monitorsPopulated && Array.isArray(st.monitors) && st.monitors.length > 0) {
@@ -217,6 +247,53 @@
     postJson("/api/ui/select-roi")
       .then(() => showToast("已打开主屏框选器：拖动红金框选定小地图后按 Enter 确认"))
       .catch((e) => showToast("启动框选器失败：" + e.message));
+
+  if ($("automark-toggle-wrap")) {
+    $("automark-toggle-wrap").onclick = async () => {
+      const next = !lastAutoMark.enabled;
+      try {
+        await postJson("/api/ui/auto-mark", { enabled: next });
+        showToast(next ? "已开启开箱/清怪自动标点（丢锁时保守弹窗确认）" : "已关闭开箱/清怪自动标点");
+      } catch (e) {
+        showToast("切换失败：" + e.message);
+      }
+    };
+  }
+
+  if ($("btn-automark-undo")) {
+    $("btn-automark-undo").onclick = async () => {
+      try {
+        const r = await postJson("/api/auto-mark/undo");
+        showToast(`已撤销自动标点：${(r.undone && r.undone.name) || "点位"}`);
+      } catch (e) {
+        showToast(e.message);
+      }
+    };
+  }
+
+  if ($("btn-automark-yes")) {
+    $("btn-automark-yes").onclick = async () => {
+      const mid = lastAutoMark.pending_confirm ? lastAutoMark.pending_confirm.marker_id : "";
+      try {
+        const r = await postJson("/api/auto-mark/confirm", { marker_id: mid });
+        showToast(`已确认标记：${(r.confirmed && r.confirmed.name) || "点位"}`);
+      } catch (e) {
+        showToast(e.message);
+      }
+    };
+  }
+
+  if ($("btn-automark-no")) {
+    $("btn-automark-no").onclick = async () => {
+      const mid = lastAutoMark.pending_confirm ? lastAutoMark.pending_confirm.marker_id : "";
+      try {
+        await postJson("/api/auto-mark/dismiss", { marker_id: mid });
+        showToast("已忽略本次候选点位");
+      } catch (e) {
+        showToast(e.message);
+      }
+    };
+  }
 
   $("sel-monitor").onchange = () => {
     const idx = Number($("sel-monitor").value);

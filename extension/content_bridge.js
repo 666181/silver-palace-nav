@@ -527,6 +527,8 @@
           window.dispatchEvent(new CustomEvent("sp-nav:progress-sync", { detail: data }));
         } else if (data && data.type === "assets_updated") {
           window.dispatchEvent(new CustomEvent("sp-nav:assets-updated", { detail: data }));
+        } else if (data && data.type === "auto_mark") {
+          window.dispatchEvent(new CustomEvent("sp-nav:auto-mark", { detail: data }));
         }
       } catch (_) {}
     });

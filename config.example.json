@@ -8,5 +8,6 @@
   "max_jump_px": 180.0,
   "ema_alpha": 0.45,
   "host": "127.0.0.1",
-  "port": 18765
+  "port": 18765,
+  "auto_mark_chests": true
 }

@@ -43,6 +43,7 @@ class AppConfig:
     host: str = "127.0.0.1"
     port: int = 18765
     lan_token: str | None = None
+    auto_mark_chests: bool = True
 
 
 def default_minimap_roi(mon_w: int, mon_h: int) -> RoiRect:
@@ -88,6 +89,7 @@ def load_config(path: Path) -> AppConfig:
         host=str(raw.get("host", "127.0.0.1")),
         port=int(raw.get("port", 18765)),
         lan_token=(str(raw["lan_token"]).strip() or None) if raw.get("lan_token") is not None else None,
+        auto_mark_chests=bool(raw.get("auto_mark_chests", True)),
     )
 
 
@@ -106,6 +108,7 @@ def save_config(cfg: AppConfig, path: Path) -> None:
             "host": cfg.host,
             "port": cfg.port,
             "lan_token": cfg.lan_token,
+            "auto_mark_chests": bool(cfg.auto_mark_chests),
         }
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

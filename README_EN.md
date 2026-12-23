@@ -10,6 +10,7 @@ Just double-click a single launcher (**`白银之城导航.bat`**) to open the u
 
 - **🖥️ PC Browser Secondary Monitor (Zero Extension Required)**: Transparently caches and hosts the **100% complete, unaltered Gucia Library web app** (preserving every original marker icon, AI route planner, underground sewer view, settings, and original author support links) while non-intrusively injecting a live golden player arrow, segmented movement trail, smooth auto-follow, and one-click Region Batch Mark + Undo.
 - **📱 Wireless Phone / Tablet Secondary Monitor (iOS & Android PWA)**: No second physical monitor? Flip one toggle switch to hot-bind your LAN IP and display a high-res QR code + 6-digit pairing code. Scan on any phone or iPad on the same Wi-Fi to get the exact same full map with live tracking (supports *Add to Home Screen* fullscreen PWA mode).
+- **📦 Pure-CV Auto-Mark Chests & Stationary Explore Events (Conservative Two-Tier · New in v1.3)**: Detects the right-side reward toast (`Reactor Crystal` + `Reputation` / `Ounce`) via lightweight template matching (~2 ms/tick) across **588 surface chests and stationary crystal-dropping explore events** (Danger Zones, Bosses, Rescues, Wall Games, Street Scenes, Lamp Calibration, Relic Repair — intentionally excluding chase/moving events like Runaway Electro-Cell and Runaway Cat), backtracking your position by ~1.6 s to auto-mark with a 6 s one-click **Undo** toast. When tracking is lost, confidence is low, combat kiting distance is borderline, or nearby markers overlap, it conservatively prompts **Confirm / Ignore** across PC & phone instead of guessing (toggleable anytime in the desktop control center).
 - **🔄 Automatic Upstream Sync (`ETag`)**: Silently checks `gucia-library.pages.dev` via conditional `If-None-Match` (`ETag`) requests on launch and on demand — whenever the map author adds new chests, fixes markers, or updates artwork, your local cache updates automatically without losing your progress (with seamless offline cache fallback).
 - **💾 Unified Progress & Lossless Gucia JSON Interop**: PC and phone views sync live over WebSocket against `data/progress.json`. Import (Merge or Replace) and export `region-blocks-v1` JSON files directly inside the desktop app with 100% lossless preservation of indoor/sewer IDs and custom notes.
 - **Chrome/Edge Extension Compatible**: Still prefer opening `https://gucia-library.pages.dev/` directly? The original `extension/` MV3 bridge remains fully compatible.
@@ -18,7 +19,7 @@ Just double-click a single launcher (**`白银之城导航.bat`**) to open the u
 
 ## Quick Start (3 Steps)
 
-> Download the ready-to-run package `silver-palace-nav-v1.2.0.zip` from the **[Releases page](https://github.com/666181/silver-palace-nav/releases/latest)** and extract it.
+> Download the latest ready-to-run release archive from the **[Releases page](https://github.com/666181/silver-palace-nav/releases/latest)** and extract it.
 
 ### Step 1: Launch the App
 Double-click **`白银之城导航.bat`**.

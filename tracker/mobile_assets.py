@@ -14,6 +14,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from tracker.auto_mark import ChestMarker
 from tracker.map_assets import MAP_HEIGHT, MAP_WIDTH, _USER_AGENT
 
 DEFAULT_BASE_URL = "https://gucia-library.pages.dev"
@@ -26,6 +27,23 @@ ASSET_PATHS: dict[str, str] = {
 }
 
 _MARKERS_ASSIGN_RE = re.compile(r"\bmarkersData\s*=\s*\[")
+# Explicit whitelist of stationary / in-place explore events that award 反应釜晶体 + 声望/盎司
+# right at the marker location. Moving/chase events (e.g. explore_cell 捕捉失控电胞,
+# explore_cat 猫咪出逃) are intentionally excluded because players finish far from the marker.
+_STATIONARY_EXPLORE_CRYSTAL_ITEMS = frozenset(
+    {
+        "explore_danger",     # 清理危险区域
+        "explore_boss",       # 对决强敌
+        "explore_crisis",     # 危机平定
+        "explore_nightmare",  # 集群噩梦
+        "explore_erosion",    # 侵蚀之潮
+        "explore_rescue",     # 人质解救
+        "explore_wallgame",   # 墙壁上的游戏
+        "explore_scene",      # 重现街景
+        "explore_calibrate",  # 校准故障灯具
+        "explore_repair",     # 古迹修复
+    }
+)
 _SAFE_ICON_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(?:svg|png|webp)$", re.IGNORECASE)
 _SAFE_SHOT_RE = re.compile(
     r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?\.(?:webp|png|jpg|jpeg)$", re.IGNORECASE
@@ -68,6 +86,61 @@ def _default_fetcher(url: str, if_none_match: str | None) -> FetchResponse:
             etag = exc.headers.get("ETag") if exc.headers else if_none_match
             return FetchResponse(status=304, body=b"", etag=etag)
         raise
+
+
+def parse_surface_chests_from_data_js(js_text: str) -> list[ChestMarker]:
+    """Extract surface chests and stationary crystal-reward explore events from Gucia data.js."""
+    if not js_text:
+        return []
+    match = _MARKERS_ASSIGN_RE.search(js_text)
+    if not match:
+        return []
+    array_start = match.end() - 1
+    decoder = json.JSONDecoder()
+    try:
+        items, _ = decoder.raw_decode(js_text, array_start)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+
+    chests: list[ChestMarker] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("indoor") or entry.get("provisional"):
+            continue
+        cat_id = str(entry.get("categoryId") or "")
+        item_id = str(entry.get("itemId") or entry.get("subCategory") or "").strip()
+        if cat_id == "chest":
+            eligible = True
+        elif cat_id == "explore":
+            eligible = item_id in _STATIONARY_EXPLORE_CRYSTAL_ITEMS
+        else:
+            eligible = False
+        if not eligible:
+            continue
+        mid = entry.get("id")
+        pos = entry.get("pos")
+        if not isinstance(mid, str) or not mid or not isinstance(pos, list) or len(pos) < 2:
+            continue
+        try:
+            lat, lng = float(pos[0]), float(pos[1])
+        except (TypeError, ValueError):
+            continue
+        name = str(entry.get("name") or entry.get("title") or item_id or "点位").strip()
+        region = str(entry.get("region") or entry.get("area") or "").strip()
+        chests.append(
+            ChestMarker(
+                id=mid,
+                name=name or "点位",
+                x=lng,
+                y=float(MAP_HEIGHT) - lat,
+                region=region,
+                sub_category=item_id,
+            )
+        )
+    return chests
 
 
 def parse_marker_ids_from_data_js(js_text: str) -> tuple[set[str], set[str]]:
@@ -145,6 +218,7 @@ class MobileAssetManager:
         self._meta: dict[str, dict[str, object]] = self._load_meta()
         self._all_ids: set[str] = set()
         self._surface_ids: set[str] = set()
+        self._surface_chests: list[ChestMarker] = []
         self._refresh_marker_index()
 
     @property
@@ -181,6 +255,10 @@ class MobileAssetManager:
         with self._lock:
             return (set(self._all_ids), set(self._surface_ids))
 
+    def get_surface_chests(self) -> list[ChestMarker]:
+        with self._lock:
+            return list(self._surface_chests)
+
     def _load_meta(self) -> dict[str, dict[str, object]]:
         if not self._meta_path.exists():
             return {}
@@ -212,6 +290,7 @@ class MobileAssetManager:
                 if all_ids:
                     self._all_ids = all_ids
                     self._surface_ids = surface_ids
+                    self._surface_chests = parse_surface_chests_from_data_js(text)
             except OSError:
                 pass
 

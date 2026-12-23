@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 from aiohttp import WSMsgType, web
 
+from tracker.auto_mark import AutoChestMarker, AutoMarkEvent, default_loot_roi
 from tracker.bigmap_matcher import BigMapMatcher
 from tracker.capture import ScreenCapturer
 from tracker.config import (
@@ -215,6 +216,8 @@ def create_app(
     on_select_roi: Callable[[], None] | None = None,
     on_open_data_dir: Callable[[], None] | None = None,
     on_control_clients_empty: Callable[[], None] | None = None,
+    auto_marker: AutoChestMarker | None = None,
+    on_toggle_auto_mark: Callable[[bool], dict[str, Any]] | None = None,
 ) -> web.Application:
     app = web.Application()
     # Map WebSocket -> is_loopback
@@ -310,6 +313,11 @@ def create_app(
             "version": version,
         }
         await _broadcast_raw(json.dumps(msg, ensure_ascii=False))
+
+    async def broadcast_auto_mark(event: AutoMarkEvent | dict[str, Any]) -> None:
+        payload = event.to_dict() if isinstance(event, AutoMarkEvent) else dict(event)
+        payload["type"] = "auto_mark"
+        await _broadcast_raw(json.dumps(payload, ensure_ascii=False))
 
     async def disconnect_lan_websockets() -> None:
         for ws, is_lb in list(ws_clients.items()):
@@ -523,6 +531,78 @@ def create_app(
             return web.json_response({"ok": True, "monitor_index": idx})
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_ui_auto_mark(request: web.Request) -> web.Response:
+        if not _is_loopback(request) or not _is_allowed_origin(request, cfg.port, True):
+            return web.json_response({"ok": False, "error": "Loopback only"}, status=403)
+        if auto_marker is None and on_toggle_auto_mark is None:
+            return web.json_response({"ok": False, "error": "auto-mark unavailable"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        enabled = bool(body.get("enabled", True)) if isinstance(body, dict) else True
+        if on_toggle_auto_mark is not None:
+            status = on_toggle_auto_mark(enabled)
+        else:
+            assert auto_marker is not None
+            auto_marker.set_enabled(enabled)
+            status = auto_marker.get_status()
+        return web.json_response({"ok": True, "auto_mark": status})
+
+    async def handle_auto_mark_undo(request: web.Request) -> web.Response:
+        is_lb = _is_loopback(request)
+        if not _is_allowed_origin(request, cfg.port, is_lb):
+            return web.json_response({"ok": False, "error": "forbidden origin"}, status=403)
+        if not is_lb and not _is_lan_authenticated(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+        if auto_marker is None or progress_store is None:
+            return web.json_response({"ok": False, "error": "auto-mark unavailable"}, status=400)
+        ev = auto_marker.pop_undo()
+        if ev is None:
+            return web.json_response({"ok": False, "error": "没有可撤销的自动标箱记录"}, status=400)
+        progress_store.set_single(ev.marker_id, False, surface_ids=_surface_ids())
+        await broadcast_progress()
+        await broadcast_auto_mark({"mode": "undone", "marker_id": ev.marker_id, "name": ev.name})
+        return web.json_response({"ok": True, "undone": ev.to_dict(), "auto_mark": auto_marker.get_status()})
+
+    async def handle_auto_mark_confirm(request: web.Request) -> web.Response:
+        is_lb = _is_loopback(request)
+        if not _is_allowed_origin(request, cfg.port, is_lb):
+            return web.json_response({"ok": False, "error": "forbidden origin"}, status=403)
+        if not is_lb and not _is_lan_authenticated(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+        if auto_marker is None or progress_store is None:
+            return web.json_response({"ok": False, "error": "auto-mark unavailable"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        mid = str(body.get("marker_id", "")).strip() if isinstance(body, dict) else ""
+        ev = auto_marker.confirm_pending(marker_id=mid or None)
+        if ev is None:
+            return web.json_response({"ok": False, "error": "当前没有待确认的宝箱"}, status=400)
+        progress_store.set_single(ev.marker_id, True, surface_ids=_surface_ids())
+        await broadcast_progress()
+        await broadcast_auto_mark(ev)
+        return web.json_response({"ok": True, "confirmed": ev.to_dict(), "auto_mark": auto_marker.get_status()})
+
+    async def handle_auto_mark_dismiss(request: web.Request) -> web.Response:
+        is_lb = _is_loopback(request)
+        if not _is_allowed_origin(request, cfg.port, is_lb):
+            return web.json_response({"ok": False, "error": "forbidden origin"}, status=403)
+        if not is_lb and not _is_lan_authenticated(request):
+            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+        if auto_marker is None:
+            return web.json_response({"ok": False, "error": "auto-mark unavailable"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        mid = str(body.get("marker_id", "")).strip() if isinstance(body, dict) else ""
+        auto_marker.dismiss_pending(marker_id=mid or None)
+        await broadcast_auto_mark({"mode": "dismissed", "marker_id": mid})
+        return web.json_response({"ok": True, "auto_mark": auto_marker.get_status()})
 
     async def handle_map_redirect(request: web.Request) -> web.StreamResponse:
         qs = request.query_string
@@ -1031,9 +1111,21 @@ def create_app(
                     now_ms = int(time.time() * 1000)
                     need_big = state_machine.wants_bigmap_frame(t0 - last_big_check)
                     try:
-                        full_bgr, mini_bgr = await loop.run_in_executor(
+                        grabbed = await loop.run_in_executor(
                             worker_pool, frame_provider, need_big
                         )
+                        loot_bgr: np.ndarray | None = None
+                        loot_src_h = 0
+                        if isinstance(grabbed, tuple) and len(grabbed) >= 4:
+                            full_bgr, mini_bgr, loot_bgr, loot_src_h = grabbed[0], grabbed[1], grabbed[2], int(grabbed[3])
+                        else:
+                            full_bgr, mini_bgr = grabbed[0], grabbed[1]
+                            if full_bgr is not None and full_bgr.size > 0:
+                                fh, fw = full_bgr.shape[:2]
+                                lr = default_loot_roi(fw, fh)
+                                loot_bgr = full_bgr[lr.y : lr.y + lr.height, lr.x : lr.x + lr.width]
+                                loot_src_h = fh
+
                         if need_big:
                             last_big_check = t0
                         if mini_bgr is not None and mini_bgr.size > 0:
@@ -1043,6 +1135,29 @@ def create_app(
                             worker_pool, state_machine.step, full_bgr, mini_bgr, now_ms
                         )
                         await broadcast_pose()
+
+                        if auto_marker is not None and progress_store is not None and asset_manager is not None:
+                            pose = state_machine.last_pose
+                            chests = asset_manager.get_surface_chests()
+                            collected_ids = set(progress_store.get_snapshot()["collected"])
+                            ev = await loop.run_in_executor(
+                                worker_pool,
+                                auto_marker.process_tick,
+                                t0,
+                                pose.state,
+                                pose.x,
+                                pose.y,
+                                pose.confidence,
+                                loot_bgr,
+                                loot_src_h,
+                                chests,
+                                collected_ids,
+                            )
+                            if ev is not None:
+                                if ev.mode == "auto":
+                                    progress_store.set_single(ev.marker_id, True, surface_ids=_surface_ids())
+                                    await broadcast_progress()
+                                await broadcast_auto_mark(ev)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -1147,6 +1262,10 @@ def create_app(
     app.router.add_post("/api/ui/open-data-dir", handle_ui_open_data_dir)
     app.router.add_post("/api/ui/select-roi", handle_ui_select_roi)
     app.router.add_post("/api/ui/switch-monitor", handle_ui_switch_monitor)
+    app.router.add_post("/api/ui/auto-mark", handle_ui_auto_mark)
+    app.router.add_post("/api/auto-mark/undo", handle_auto_mark_undo)
+    app.router.add_post("/api/auto-mark/confirm", handle_auto_mark_confirm)
+    app.router.add_post("/api/auto-mark/dismiss", handle_auto_mark_dismiss)
     app.router.add_get("/map", handle_map_redirect)
     app.router.add_get("/mobile", handle_map_redirect)
     app.router.add_get("/gucia", handle_map_redirect)
@@ -1216,6 +1335,7 @@ class NavEngineService:
         self.auth = LanAuthManager(token)
         self.progress_store = ProgressStore(self.data_dir / "progress.json")
         self.asset_manager = MobileAssetManager(self.data_dir)
+        self.auto_marker = AutoChestMarker(enabled=self.cfg.auto_mark_chests)
 
         self._cap_lock = threading.Lock()
         self._cfg_lock = threading.Lock()
@@ -1340,15 +1460,36 @@ class NavEngineService:
                     mon_w, mon_h = self._capturer.monitor_size()
                     self._roi = self.cfg.minimap_roi or default_minimap_roi(mon_w, mon_h)
 
-                    def live_provider(need_big: bool) -> tuple[np.ndarray | None, np.ndarray]:
+                    def live_provider(need_big: bool) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None, int]:
                         with self._cap_lock:
                             cap = self._capturer
                             roi = self._roi
                             if cap is None or roi is None:
-                                return (None, np.zeros((64, 64, 3), dtype=np.uint8))
+                                return (None, np.zeros((64, 64, 3), dtype=np.uint8), None, 0)
+                            mon_w, mon_h = cap.monitor_size()
+                            want_loot = (
+                                self.auto_marker.enabled
+                                and self.auto_marker.detector_ready
+                                and self._sm is not None
+                                and (
+                                    self._sm.state == "tracking"
+                                    or (self._sm.state == "lost" and self.auto_marker.has_recent_pose(time.monotonic()))
+                                )
+                            )
                             if need_big:
-                                return cap.grab_full_and_roi(roi)
-                            return (None, cap.grab_roi(roi))
+                                full_img, mini_img = cap.grab_full_and_roi(roi)
+                                loot_img = None
+                                if want_loot and full_img is not None and full_img.size > 0:
+                                    fh, fw = full_img.shape[:2]
+                                    lr = default_loot_roi(fw, fh)
+                                    loot_img = full_img[lr.y : lr.y + lr.height, lr.x : lr.x + lr.width].copy()
+                                    return (full_img, mini_img, loot_img, fh)
+                                return (full_img, mini_img, None, 0)
+                            if want_loot:
+                                lr = default_loot_roi(mon_w, mon_h)
+                                mini_img, loot_img, fh = cap.grab_mini_and_loot(roi, lr)
+                                return (None, mini_img, loot_img, fh)
+                            return (None, cap.grab_roi(roi), None, 0)
 
                     provider = live_provider
 
@@ -1369,6 +1510,8 @@ class NavEngineService:
                     on_select_roi=self.launch_roi_selector_async,
                     on_open_data_dir=self.open_data_dir,
                     on_control_clients_empty=(self.request_stop_async if self._auto_exit_on_control_close else None),
+                    auto_marker=self.auto_marker,
+                    on_toggle_auto_mark=self._toggle_auto_mark_from_ui,
                 )
 
                 async def _boot() -> None:
@@ -1591,6 +1734,7 @@ class NavEngineService:
             "total_collected": prog["total_collected"],
             "sync_status": self._last_sync_status,
             "lan": self.get_lan_status(),
+            "auto_mark": self.auto_marker.get_status(),
             "mini_bgr": mini_bgr,
         }
 
@@ -1616,6 +1760,13 @@ class NavEngineService:
             except Exception:
                 pass
             self._runner = None
+
+    def _toggle_auto_mark_from_ui(self, enabled: bool) -> dict[str, Any]:
+        val = self.auto_marker.set_enabled(enabled)
+        with self._cfg_lock:
+            self.cfg.auto_mark_chests = val
+            save_config(self.cfg, self.config_path)
+        return self.auto_marker.get_status()
 
     def _get_control_state_for_web(self) -> dict[str, Any]:
         from tracker.capture import list_monitors
@@ -1762,6 +1913,7 @@ def main() -> None:
         print(f"[白银之城导航] 已自动标定小地图比例 scale={cfg.minimap_scale} ({mode}) 并写入 {args.config}")
 
     sm = NavStateMachine(cfg, big_matcher, mini_tracker, on_scale_calibrated=persist_scale)
+    auto_marker = AutoChestMarker(enabled=cfg.auto_mark_chests)
 
     capturer: ScreenCapturer | None = None
     if is_replay:
@@ -1777,11 +1929,30 @@ def main() -> None:
             f"后端={capturer.backend_name}，小地图框={roi}"
         )
 
-        def live_provider(need_big: bool) -> tuple[np.ndarray | None, np.ndarray]:
+        def live_provider(need_big: bool) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None, int]:
             assert capturer is not None
+            cw, ch = capturer.monitor_size()
+            want_loot = (
+                auto_marker.enabled
+                and auto_marker.detector_ready
+                and (
+                    sm.state == "tracking"
+                    or (sm.state == "lost" and auto_marker.has_recent_pose(time.monotonic()))
+                )
+            )
             if need_big:
-                return capturer.grab_full_and_roi(roi)
-            return (None, capturer.grab_roi(roi))
+                full_img, mini_img = capturer.grab_full_and_roi(roi)
+                if want_loot and full_img is not None and full_img.size > 0:
+                    fh, fw = full_img.shape[:2]
+                    lr = default_loot_roi(fw, fh)
+                    loot_img = full_img[lr.y : lr.y + lr.height, lr.x : lr.x + lr.width].copy()
+                    return (full_img, mini_img, loot_img, fh)
+                return (full_img, mini_img, None, 0)
+            if want_loot:
+                lr = default_loot_roi(cw, ch)
+                mini_img, loot_img, fh = capturer.grab_mini_and_loot(roi, lr)
+                return (None, mini_img, loot_img, fh)
+            return (None, capturer.grab_roi(roi), None, 0)
 
         provider = live_provider
 
@@ -1794,6 +1965,12 @@ def main() -> None:
         save_config(cfg, args.config)
         return (nt, nc)
 
+    def toggle_auto_mark_cli(enabled: bool) -> dict[str, Any]:
+        val = auto_marker.set_enabled(enabled)
+        cfg.auto_mark_chests = val
+        save_config(cfg, args.config)
+        return auto_marker.get_status()
+
     app = create_app(
         sm,
         config=cfg,
@@ -1804,6 +1981,8 @@ def main() -> None:
         auth_manager=auth_mgr,
         on_rotate_lan=rotate_cli,
         lan_status_getter=lambda: {"enabled": bool(args.lan), "lan_ip": primary_ip if args.lan else None},
+        auto_marker=auto_marker,
+        on_toggle_auto_mark=toggle_auto_mark_cli,
     )
     print(f"[白银之城导航] 电脑副屏地图（100%原版Gucia）：http://127.0.0.1:{port}/gucia/")
     print(f"[白银之城导航] 调试面板：http://127.0.0.1:{port}/debug")
