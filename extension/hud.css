@@ -330,3 +330,62 @@ html[data-theme="parchment"] #sp-nav-batch-popover button.primary {
     max-height: 58vh;
   }
 }
+
+/* === Collapsible / Mini Floating Pill & Mobile Touch Support === */
+.sp-nav-header {
+  touch-action: none;
+}
+
+.sp-nav-toggle {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px !important;
+  line-height: 1;
+  border-radius: 6px !important;
+}
+
+.sp-nav-expand-hint {
+  display: none;
+  font-size: 11px;
+  opacity: 0.85;
+  line-height: 1;
+}
+
+#sp-nav-hud.collapsed {
+  min-width: 0;
+  width: auto;
+  padding: 8px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+#sp-nav-hud.collapsed .sp-nav-header {
+  margin-bottom: 0;
+  gap: 6px;
+  cursor: pointer;
+}
+
+#sp-nav-hud.collapsed .sp-nav-title,
+#sp-nav-hud.collapsed .sp-nav-debug,
+#sp-nav-hud.collapsed .sp-nav-toggle,
+#sp-nav-hud.collapsed .sp-nav-reload,
+#sp-nav-hud.collapsed .sp-nav-actions {
+  display: none !important;
+}
+
+#sp-nav-hud.collapsed .sp-nav-expand-hint {
+  display: inline-block;
+}
+
+@media (max-width: 600px) {
+  #sp-nav-hud:not(.collapsed) {
+    min-width: 260px;
+    max-width: calc(100vw - 20px);
+  }
+}

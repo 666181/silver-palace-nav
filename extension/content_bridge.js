@@ -71,6 +71,8 @@
     '  <span class="sp-nav-dot" id="sp-nav-dot"></span>',
     '  <span class="sp-nav-title" id="sp-nav-status">未连接本地服务</span>',
     '  <a class="sp-nav-debug" href="' + DEBUG_URL + '" target="_blank" rel="noopener" title="打开本地调试面板">调试</a>',
+    '  <button type="button" class="sp-nav-toggle" id="sp-nav-toggle" title="收起为悬浮球">—</button>',
+    '  <span class="sp-nav-expand-hint" aria-hidden="true">▸</span>',
     "</div>",
     '<div class="sp-nav-reload hidden" id="sp-nav-reload">',
     '  <span>扩展刚加载，请刷新接管地图</span>',
@@ -389,25 +391,111 @@
     }
   });
 
-  // Draggable HUD positioning.
-  let dragOffset = null;
-  dragHandle.addEventListener("mousedown", (evt) => {
-    if (evt.target && evt.target.tagName === "A") return;
+  // Collapsible mini-pill state (auto-collapsed on narrow/mobile screens by default).
+  const COLLAPSE_STORAGE_KEY = "sp_nav_hud_collapsed";
+  const toggleBtn = hud.querySelector("#sp-nav-toggle");
+  let isCollapsed = false;
+  try {
+    const saved = window.localStorage.getItem(COLLAPSE_STORAGE_KEY);
+    if (saved === "1") {
+      isCollapsed = true;
+    } else if (saved === "0") {
+      isCollapsed = false;
+    } else {
+      isCollapsed = window.innerWidth <= 768;
+    }
+  } catch (_) {
+    isCollapsed = window.innerWidth <= 768;
+  }
+
+  function clampHudIntoViewport() {
+    if (!userDraggedHud) return;
+    const curLeft = parseFloat(hud.style.left);
+    const curTop = parseFloat(hud.style.top);
+    if (Number.isNaN(curLeft) || Number.isNaN(curTop)) return;
+    const maxLeft = Math.max(8, window.innerWidth - hud.offsetWidth - 8);
+    const maxTop = Math.max(8, window.innerHeight - hud.offsetHeight - 8);
+    hud.style.left = Math.max(8, Math.min(maxLeft, curLeft)) + "px";
+    hud.style.top = Math.max(8, Math.min(maxTop, curTop)) + "px";
+  }
+
+  function setCollapsed(next, persist) {
+    isCollapsed = Boolean(next);
+    hud.classList.toggle("collapsed", isCollapsed);
+    if (isCollapsed && batchOpen) {
+      closeBatchPopover();
+    }
+    if (persist) {
+      try {
+        window.localStorage.setItem(COLLAPSE_STORAGE_KEY, isCollapsed ? "1" : "0");
+      } catch (_) {}
+    }
+    requestAnimationFrame(() => {
+      clampHudIntoViewport();
+      if (batchOpen) positionPopover();
+    });
+  }
+
+  setCollapsed(isCollapsed, false);
+
+  if (toggleBtn) {
+    toggleBtn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      setCollapsed(true, true);
+    });
+  }
+
+  // Draggable HUD positioning (Pointer Events: supports both mouse and mobile touch).
+  let dragState = null;
+  hud.addEventListener("pointerdown", (evt) => {
+    if (evt.button !== undefined && evt.button !== 0) return;
+    const target = evt.target;
+    if (!isCollapsed) {
+      if (!dragHandle.contains(target)) return;
+      if (target && (target.tagName === "A" || target.tagName === "BUTTON")) return;
+    }
     const rect = hud.getBoundingClientRect();
-    dragOffset = { dx: evt.clientX - rect.left, dy: evt.clientY - rect.top };
-    userDraggedHud = true;
+    dragState = {
+      pointerId: evt.pointerId,
+      dx: evt.clientX - rect.left,
+      dy: evt.clientY - rect.top,
+      startX: evt.clientX,
+      startY: evt.clientY,
+      moved: false,
+    };
+    if (hud.setPointerCapture) {
+      try { hud.setPointerCapture(evt.pointerId); } catch (_) {}
+    }
   });
-  window.addEventListener("mousemove", (evt) => {
-    if (!dragOffset) return;
+
+  window.addEventListener("pointermove", (evt) => {
+    if (!dragState || evt.pointerId !== dragState.pointerId) return;
+    const dist = Math.hypot(evt.clientX - dragState.startX, evt.clientY - dragState.startY);
+    if (!dragState.moved && dist < 5) return;
+    dragState.moved = true;
+    userDraggedHud = true;
     hud.style.right = "auto";
     hud.style.bottom = "auto";
-    hud.style.left = Math.max(8, Math.min(window.innerWidth - hud.offsetWidth - 8, evt.clientX - dragOffset.dx)) + "px";
-    hud.style.top = Math.max(8, Math.min(window.innerHeight - hud.offsetHeight - 8, evt.clientY - dragOffset.dy)) + "px";
+    const maxLeft = Math.max(8, window.innerWidth - hud.offsetWidth - 8);
+    const maxTop = Math.max(8, window.innerHeight - hud.offsetHeight - 8);
+    hud.style.left = Math.max(8, Math.min(maxLeft, evt.clientX - dragState.dx)) + "px";
+    hud.style.top = Math.max(8, Math.min(maxTop, evt.clientY - dragState.dy)) + "px";
     if (batchOpen) positionPopover();
   });
-  window.addEventListener("mouseup", () => {
-    dragOffset = null;
+
+  function endDrag(evt) {
+    if (!dragState || evt.pointerId !== dragState.pointerId) return;
+    const wasMoved = dragState.moved;
+    dragState = null;
+    if (isCollapsed && !wasMoved) {
+      setCollapsed(false, true);
+    }
+  }
+  window.addEventListener("pointerup", endDrag);
+  window.addEventListener("pointercancel", () => {
+    dragState = null;
   });
+  window.addEventListener("resize", clampHudIntoViewport);
 
   let lastSewerOpen = false;
   function syncDrawerDock() {
