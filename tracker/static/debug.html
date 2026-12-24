@@ -49,7 +49,7 @@
   </div>
   <script>
     const STATE_TEXT = {
-      idle: "等待开一次大地图 (M) 锁点",
+      idle: "等待自动识别小地图锁点（也可按 M 速锁）",
       locking: "正在识别游戏大地图...",
       calibrating: "正在标定小地图比例...",
       tracking: "已锁定 · 实时跟跑中",
@@ -63,24 +63,78 @@
         body: JSON.stringify({ action })
       });
     }
-    async function poll() {
+    let lastFrameEtag = "";
+    let currentFrameUrl = "";
+    let pollTimer = null;
+    let frameBusy = false;
+
+    async function refreshPreview() {
+      if (document.hidden || frameBusy) return;
+      frameBusy = true;
       try {
-        const r = await fetch("/api/state");
+        const headers = lastFrameEtag ? { "If-None-Match": lastFrameEtag } : {};
+        const resp = await fetch("/api/frame.jpg", { cache: "no-store", headers });
+        if (resp.status === 304 || !resp.ok) return;
+        const etag = resp.headers.get("ETag") || "";
+        const blob = await resp.blob();
+        if (!blob || blob.size === 0) return;
+        const nextUrl = URL.createObjectURL(blob);
+        const pre = new Image();
+        pre.onload = () => {
+          document.getElementById("preview").src = nextUrl;
+          if (currentFrameUrl) URL.revokeObjectURL(currentFrameUrl);
+          currentFrameUrl = nextUrl;
+          if (etag) lastFrameEtag = etag;
+        };
+        pre.onerror = () => URL.revokeObjectURL(nextUrl);
+        pre.src = nextUrl;
+      } catch (_e) {
+      } finally {
+        frameBusy = false;
+      }
+    }
+
+    async function poll() {
+      if (document.hidden) return;
+      try {
+        const r = await fetch("/api/state", { cache: "no-store" });
         const d = await r.json();
-        document.getElementById("state").textContent = STATE_TEXT[d.state] || d.state;
+        const g = d.game || null;
+        if (g && g.capture_mode === "game_window" && !g.running) {
+          document.getElementById("state").textContent = `等待游戏启动 (${g.process_name || "SilverPalaceClient-Win64-Shipping.exe"})`;
+        } else if (g && g.capture_mode === "game_window" && g.minimized) {
+          document.getElementById("state").textContent = "游戏窗口已最小化，恢复后自动继续";
+        } else if (d.state === "locking" && d.lock_confirmed) {
+          document.getElementById("state").textContent = "大地图已锁点 · 关闭大地图开始追踪";
+        } else {
+          document.getElementById("state").textContent = STATE_TEXT[d.state] || d.state;
+        }
         document.getElementById("xy").textContent = `${d.x}, ${d.y}`;
         document.getElementById("latlng").textContent = `${d.lng} · ${d.lat}`;
-        document.getElementById("heading").textContent = `${d.heading}° (${d.mode})`;
+        const modeLabel = d.mode === "rotating" ? "锁定视角" : "固定朝北";
+        document.getElementById("heading").textContent = `${d.heading}° (${modeLabel} / 配置:${d.minimap_mode || d.mode})`;
         document.getElementById("conf").textContent = `${(d.confidence * 100).toFixed(1)}%`;
         document.getElementById("scale").textContent = d.scale ?? "待标定";
         document.getElementById("clients").textContent = d.clients ?? 0;
-        document.getElementById("preview").src = `/api/frame.jpg?t=${Date.now()}`;
+        refreshPreview();
       } catch (e) {
         document.getElementById("state").textContent = "未连接本地服务";
+      } finally {
+        clearTimeout(pollTimer);
+        if (!document.hidden) pollTimer = setTimeout(poll, 500);
       }
     }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(pollTimer);
+      } else {
+        poll();
+      }
+    });
+    window.addEventListener("beforeunload", () => {
+      if (currentFrameUrl) URL.revokeObjectURL(currentFrameUrl);
+    });
     poll();
-    setInterval(poll, 500);
   </script>
 </body>
 </html>

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from tracker.capture import ScreenCapturer
 from tracker.config import RoiRect, clamp_roi, default_minimap_roi, load_config, save_config
+from tracker.window_capture import find_game_window
 
 
 def _enable_dpi_awareness() -> None:
@@ -23,12 +24,17 @@ def select_minimap_roi(config_path: Path, master: tk.Misc | None = None) -> RoiR
     if master is None:
         _enable_dpi_awareness()
     cfg = load_config(config_path)
-    capturer = ScreenCapturer(monitor_index=cfg.monitor_index, backend="mss")
-    mon = capturer.monitor_rect
-    capturer.close()
-
-    mon_w, mon_h = mon["width"], mon["height"]
-    mon_left, mon_top = mon["left"], mon["top"]
+    # 窗口采集模式下优先直接对齐游戏客户区，确保窗口化时坐标 1:1 吻合
+    game_win = find_game_window(cfg.game_process_name) if cfg.capture_mode == "game_window" else None
+    if game_win is not None and not game_win.minimized and game_win.client_width >= 200 and game_win.client_height >= 150:
+        mon_w, mon_h = game_win.client_width, game_win.client_height
+        mon_left, mon_top = game_win.client_left, game_win.client_top
+    else:
+        capturer = ScreenCapturer(monitor_index=cfg.monitor_index, backend="mss")
+        mon = capturer.monitor_rect
+        capturer.close()
+        mon_w, mon_h = mon["width"], mon["height"]
+        mon_left, mon_top = mon["left"], mon["top"]
     current = cfg.minimap_roi or default_minimap_roi(mon_w, mon_h)
     selected: dict[str, RoiRect | None] = {"roi": current}
 
@@ -48,7 +54,7 @@ def select_minimap_roi(config_path: Path, master: tk.Misc | None = None) -> RoiR
     )
     canvas.create_text(
         mon_w // 2,
-        64,
+        max(64, int(mon_h * 0.045)),
         text=hint,
         fill="#f7df8b",
         font=("Microsoft YaHei", 16, "bold"),

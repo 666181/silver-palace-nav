@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.wintypes
 import datetime
 import json
 import os
@@ -52,13 +53,15 @@ class DesktopController:
         self.service = service
 
     @staticmethod
-    def format_pose_status(pose: dict[str, Any]) -> str:
+    def format_pose_status(pose: dict[str, Any], lock_confirmed: bool = False) -> str:
         st = str(pose.get("state", "idle"))
         x = float(pose.get("x", 0.0))
         y = float(pose.get("y", 0.0))
         if st == "tracking":
             return f"定位追踪中 ({x:.0f}, {y:.0f})"
         if st == "locking":
+            if lock_confirmed:
+                return "大地图已锁点 · 关闭大地图开始追踪"
             return "正在识别大地图锁点..."
         if st == "paused":
             return "已暂停追踪"
@@ -106,11 +109,17 @@ def _render_minimap_preview_pil(mini_bgr: np.ndarray | None, size: int = 160) ->
     if mini_bgr is None or mini_bgr.size == 0:
         img = Image.new("RGB", (size, size), (16, 21, 33))
         return img
-    vis = cv2.resize(mini_bgr, (size, size), interpolation=cv2.INTER_AREA)
+    h, w = mini_bgr.shape[:2]
+    interp = cv2.INTER_AREA if max(h, w) > size else cv2.INTER_LINEAR
+    vis = cv2.resize(mini_bgr, (size, size), interpolation=interp)
     c = size // 2
     r = size // 2
-    cv2.circle(vis, (c, c), int(r * 0.78), (80, 210, 255), 1, cv2.LINE_AA)
-    cv2.circle(vis, (c, c), int(r * 0.22), (80, 210, 255), 1, cv2.LINE_AA)
+    ring_thick = 2 if size >= 200 else 1
+    cv2.circle(vis, (c, c), int(round(r * 0.78)), (80, 210, 255), ring_thick, cv2.LINE_AA)
+    cv2.circle(vis, (c, c), int(round(r * 0.22)), (80, 210, 255), ring_thick, cv2.LINE_AA)
+    tick = max(4, size // 36)
+    cv2.line(vis, (c - tick, c), (c + tick, c), (140, 225, 255), 1, cv2.LINE_AA)
+    cv2.line(vis, (c, c - tick), (c, c + tick), (140, 225, 255), 1, cv2.LINE_AA)
     rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
     return Image.fromarray(rgb)
 
@@ -140,8 +149,20 @@ class SilverPalaceDesktopApp:
 
         self.root = tk.Tk()
         self.root.title("白银之城 · 一体化副屏导航软件")
-        self.root.geometry("840x630")
-        self.root.minsize(780, 580)
+        # 根据实际窗口 DPI 计算物理像素缩放倍率，避免 4K 175% 等高缩放下字体放大但窗体仍偏小
+        try:
+            dpi = float(self.root.winfo_fpixels("1i"))
+        except Exception:
+            dpi = 96.0
+        self._ui_scale = max(1.0, min(3.0, dpi / 96.0))
+        scr_w = max(800, int(self.root.winfo_screenwidth()))
+        scr_h = max(600, int(self.root.winfo_screenheight()))
+        init_w = min(self._s(900), max(720, scr_w - 40))
+        init_h = min(self._s(680), max(540, scr_h - 80))
+        min_w = min(self._s(780), init_w)
+        min_h = min(self._s(580), init_h)
+        self.root.geometry(f"{init_w}x{init_h}")
+        self.root.minsize(min_w, min_h)
         self.root.configure(bg=BG)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -151,6 +172,10 @@ class SilverPalaceDesktopApp:
 
         if self._auto_poll:
             self._schedule_poll()
+
+    def _s(self, px: int) -> int:
+        """将 96 DPI 基准像素按当前界面 DPI 倍率换算为物理像素。"""
+        return max(1, int(round(px * getattr(self, "_ui_scale", 1.0))))
 
     @staticmethod
     def _safe_list_monitors() -> list[dict[str, int]]:
@@ -213,9 +238,12 @@ class SilverPalaceDesktopApp:
         left_st = tk.Frame(top, bg=CARD)
         left_st.pack(side=tk.LEFT, padx=12, pady=10)
 
-        self.dot_canvas = tk.Canvas(left_st, width=12, height=12, bg=CARD, highlightthickness=0)
-        self.dot_canvas.pack(side=tk.LEFT, padx=(0, 8))
-        self._dot_id = self.dot_canvas.create_oval(2, 2, 11, 11, fill=WARN, outline="")
+        dot_sz = self._s(12)
+        self.dot_canvas = tk.Canvas(left_st, width=dot_sz, height=dot_sz, bg=CARD, highlightthickness=0)
+        self.dot_canvas.pack(side=tk.LEFT, padx=(0, self._s(8)))
+        self._dot_id = self.dot_canvas.create_oval(
+            self._s(2), self._s(2), self._s(11), self._s(11), fill=WARN, outline=""
+        )
 
         self.lbl_status = tk.Label(
             left_st, text="正在启动导航引擎...", bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 10, "bold")
@@ -277,7 +305,7 @@ class SilverPalaceDesktopApp:
         tk.Label(
             c_pc,
             text="免装插件直接打开 100% 完整原版 Gucia 地图（保留原版图标、AI路线计算、设置与原作者支持），内置实时箭头与区域批清，和手机共用同一份进度。",
-            bg=CARD, fg=MUTED, wraplength=355, justify=tk.LEFT, font=("Microsoft YaHei UI", 8),
+            bg=CARD, fg=MUTED, wraplength=self._s(355), justify=tk.LEFT, font=("Microsoft YaHei UI", 8),
         ).pack(anchor="w", padx=14, pady=(0, 10))
 
         pc_btns = tk.Frame(c_pc, bg=CARD)
@@ -344,7 +372,7 @@ class SilverPalaceDesktopApp:
         tk.Label(
             qr_info,
             text="首次开启若弹出 Windows 防火墙，请勾选「专用网络」允许。",
-            bg=CARD, fg=MUTED, wraplength=175, justify=tk.LEFT, font=("Microsoft YaHei UI", 8),
+            bg=CARD, fg=MUTED, wraplength=self._s(175), justify=tk.LEFT, font=("Microsoft YaHei UI", 8),
         ).pack(anchor="w", pady=(4, 0))
 
         # --- Right Card 1: Progress & Upstream Sync ---
@@ -363,7 +391,7 @@ class SilverPalaceDesktopApp:
 
         self.lbl_sync = tk.Label(
             c_data, text="正在检查 Gucia 网站标点更新...", bg=CARD, fg=MUTED,
-            wraplength=355, justify=tk.LEFT, font=("Microsoft YaHei UI", 8),
+            wraplength=self._s(355), justify=tk.LEFT, font=("Microsoft YaHei UI", 8),
         )
         self.lbl_sync.pack(anchor="w", padx=14, pady=(0, 10))
 
@@ -395,8 +423,9 @@ class SilverPalaceDesktopApp:
         prev_row = tk.Frame(c_prev, bg=CARD)
         prev_row.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 12))
 
-        self.lbl_mini = tk.Label(prev_row, bg=CARD_INNER, width=160, height=160)
-        self.lbl_mini.pack(side=tk.LEFT, padx=(0, 14))
+        # 初始无图片时不传像素尺寸，避免 Tk 按字符宽高撑爆布局
+        self.lbl_mini = tk.Label(prev_row, bg=CARD_INNER, text="加载中...", fg=MUTED, width=20, height=10)
+        self.lbl_mini.pack(side=tk.LEFT, padx=(0, self._s(14)))
 
         prev_meta = tk.Frame(prev_row, bg=CARD)
         prev_meta.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -408,10 +437,36 @@ class SilverPalaceDesktopApp:
         self.lbl_scale = tk.Label(
             prev_meta, text="小地图比例：待自动标定", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)
         )
-        self.lbl_scale.pack(anchor="w", pady=(0, 8))
+        self.lbl_scale.pack(anchor="w", pady=(0, 6))
+
+        mode_row = tk.Frame(prev_meta, bg=CARD)
+        mode_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            mode_row, text="小地图模式：", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)
+        ).pack(side=tk.LEFT)
+        self._mode_label_to_val = {
+            "自动兼容": "auto",
+            "固定朝北": "north_up",
+            "锁定视角": "rotating",
+        }
+        self._mode_val_to_label = {v: k for k, v in self._mode_label_to_val.items()}
+        self.var_minimap_mode = tk.StringVar(
+            value=self._mode_val_to_label.get(self.service.cfg.minimap_mode, "自动兼容")
+        )
+        self.cb_minimap_mode = ttk.Combobox(
+            mode_row,
+            textvariable=self.var_minimap_mode,
+            values=list(self._mode_label_to_val.keys()),
+            state="readonly",
+            width=9,
+            style="Dark.TCombobox",
+        )
+        self.cb_minimap_mode.pack(side=tk.LEFT, padx=(4, 0))
+        self.cb_minimap_mode.bind("<<ComboboxSelected>>", self._on_switch_minimap_mode)
+
         tk.Label(
             prev_meta,
-            text="使用方法：\n1. 点左上打开浏览器或手机扫码\n2. 进游戏按一次 M 打开大地图\n3. 关闭大地图即可自动跟跑",
+            text="使用方法：\n1. 点左上打开浏览器或手机扫码\n2. 进游戏自动识别小地图直接锁点\n3. 如在空旷处未锁可按 M 快速重锁",
             bg=CARD, fg=MUTED, justify=tk.LEFT, font=("Microsoft YaHei UI", 8),
         ).pack(anchor="w")
 
@@ -472,9 +527,24 @@ class SilverPalaceDesktopApp:
         snap = self.service.get_ui_snapshot()
         pose = snap["pose"]
         st = str(pose.get("state", "idle"))
-        self.dot_canvas.itemconfig(self._dot_id, fill=self.controller.status_color(st))
-        self.lbl_status.configure(text=self.controller.format_pose_status(pose))
-        self.lbl_backend.configure(text=f"[{snap['backend']}]")
+        game = snap.get("game") or {}
+        if game.get("capture_mode") == "game_window" and not game.get("running"):
+            self.dot_canvas.itemconfig(self._dot_id, fill=WARN)
+            self.lbl_status.configure(text=f"等待游戏启动 ({game.get('process_name', 'SilverPalaceClient-Win64-Shipping.exe')})")
+            self.lbl_backend.configure(text="[等待游戏]")
+        elif game.get("capture_mode") == "game_window" and game.get("minimized"):
+            self.dot_canvas.itemconfig(self._dot_id, fill=ERR)
+            self.lbl_status.configure(text="游戏窗口已最小化，恢复后自动继续")
+            self.lbl_backend.configure(text="[已最小化]")
+        else:
+            self.dot_canvas.itemconfig(self._dot_id, fill=self.controller.status_color(st))
+            self.lbl_status.configure(
+                text=self.controller.format_pose_status(pose, bool(snap.get("lock_confirmed")))
+            )
+            if snap.get("backend") == "winrt_window" and game.get("width") and game.get("height"):
+                self.lbl_backend.configure(text=f"[后台窗口 {game['width']}×{game['height']}]")
+            else:
+                self.lbl_backend.configure(text=f"[{snap['backend']}]")
 
         surf_c = snap["surface_collected_count"]
         surf_t = snap["surface_total"]
@@ -487,12 +557,20 @@ class SilverPalaceDesktopApp:
             text=f"已连设备：本机 {snap['clients_loopback']} · 手机 {snap['clients_lan']}"
         )
         sc = snap["scale"]
-        self.lbl_scale.configure(text=f"小地图比例：{sc}x" if sc else "小地图比例：待自动标定")
+        active_mode = str(pose.get("mode", "north_up"))
+        mode_tag = "锁定视角" if active_mode == "rotating" else "固定朝北"
+        self.lbl_scale.configure(
+            text=f"小地图比例：{sc}x · {mode_tag}" if sc else f"小地图比例：待自动标定 · {mode_tag}"
+        )
+        cfg_mode_lbl = self._mode_val_to_label.get(str(snap.get("minimap_mode", "auto")), "自动兼容")
+        if self.var_minimap_mode.get() != cfg_mode_lbl:
+            self.var_minimap_mode.set(cfg_mode_lbl)
 
-        # Update minimap preview image
-        pil_mini = _render_minimap_preview_pil(snap.get("mini_bgr"), size=160)
+        # 按当前 DPI 倍率渲染高清小地图预览与二维码，避免高缩放下糊图或裁切
+        mini_px = self._s(160)
+        pil_mini = _render_minimap_preview_pil(snap.get("mini_bgr"), size=mini_px)
         self._mini_photo = ImageTk.PhotoImage(pil_mini)
-        self.lbl_mini.configure(image=self._mini_photo)
+        self.lbl_mini.configure(image=self._mini_photo, text="", width=mini_px, height=mini_px)
 
         # Update LAN QR state
         lan = snap["lan"]
@@ -502,9 +580,13 @@ class SilverPalaceDesktopApp:
             url = lan["pair_url"]
             if url != self._last_qr_url:
                 self._last_qr_url = url
-                qr_img = render_qr_pil(url, scale=5, border=2).resize((168, 168), Image.Resampling.NEAREST)
+                qr_px = self._s(168)
+                qr_scale = max(5, int(round(5 * self._ui_scale)))
+                qr_img = render_qr_pil(url, scale=qr_scale, border=2).resize(
+                    (qr_px, qr_px), Image.Resampling.NEAREST
+                )
                 self._qr_photo = ImageTk.PhotoImage(qr_img)
-                self.lbl_qr.configure(image=self._qr_photo, text="", width=168, height=168)
+                self.lbl_qr.configure(image=self._qr_photo, text="", width=qr_px, height=qr_px)
         else:
             self._last_qr_url = ""
             self.btn_lan_toggle.configure(text="开启手机无线副屏", bg=GOLD, fg="#16120a")
@@ -561,6 +643,13 @@ class SilverPalaceDesktopApp:
             self.refresh_ui_once()
         except Exception as exc:
             messagebox.showerror("切换网卡失败", str(exc))
+
+    def _on_switch_minimap_mode(self, _evt: Any = None) -> None:
+        lbl = self.var_minimap_mode.get().strip()
+        mode = self._mode_label_to_val.get(lbl, "auto")
+        self.service.set_minimap_mode(mode)
+        self._set_footer_msg(f"小地图视角模式已切换为「{lbl}」")
+        self.refresh_ui_once()
 
     def _on_copy_lan_url(self) -> None:
         lan = self.service.get_lan_status()
@@ -736,6 +825,28 @@ def find_app_browser_executable() -> str | None:
     return None
 
 
+def compute_app_window_size(target_w: int = 1080, target_h: int = 760) -> tuple[int, int]:
+    """按主屏逻辑工作区尺寸（扣掉任务栏与系统 DPI 缩放）计算合适的 App 窗口大小。"""
+    try:
+        user32 = ctypes.windll.user32
+        rect = ctypes.wintypes.RECT()
+        ok = user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
+        if ok:
+            try:
+                dpi = float(user32.GetDpiForSystem())
+            except Exception:
+                dpi = 96.0
+            scale = max(1.0, dpi / 96.0)
+            work_w = max(640, int((rect.right - rect.left) / scale))
+            work_h = max(480, int((rect.bottom - rect.top) / scale))
+            win_w = min(target_w, max(640, work_w - 40))
+            win_h = min(target_h, max(480, work_h - 40))
+            return (win_w, win_h)
+    except Exception:
+        pass
+    return (target_w, target_h)
+
+
 def launch_modern_app_window(url: str, data_dir: Path) -> subprocess.Popen[Any] | None:
     """Launch a frameless-chrome native desktop app window backed by Edge/Chrome --app mode."""
     exe = find_app_browser_executable()
@@ -744,11 +855,12 @@ def launch_modern_app_window(url: str, data_dir: Path) -> subprocess.Popen[Any] 
         return None
     profile_dir = (Path(data_dir) / "app_window_profile").resolve()
     profile_dir.mkdir(parents=True, exist_ok=True)
+    win_w, win_h = compute_app_window_size()
     cmd = [
         exe,
         f"--app={url}",
         f"--user-data-dir={profile_dir}",
-        "--window-size=980,680",
+        f"--window-size={win_w},{win_h}",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-features=msEdgeSidebarV2",

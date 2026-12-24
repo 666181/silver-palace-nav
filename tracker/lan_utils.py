@@ -114,10 +114,27 @@ def generate_pair_code() -> str:
 
 
 def render_qr_svg(content: str, scale: int = 5, border: int = 2) -> str:
+    """生成带 viewBox 的自适应二维码 SVG，避免高 DPI 或容器缩放时被裁切。"""
     qr = segno.make(content, error="m")
+    w, h = qr.symbol_size(scale=scale, border=border)
     buf = io.BytesIO()
-    qr.save(buf, kind="svg", scale=scale, border=border, xmldecl=False, dark="#111622", light="#f7f4eb")
-    return buf.getvalue().decode("utf-8")
+    qr.save(
+        buf,
+        kind="svg",
+        scale=scale,
+        border=border,
+        xmldecl=False,
+        omitsize=True,
+        dark="#111622",
+        light="#f7f4eb",
+    )
+    svg = buf.getvalue().decode("utf-8")
+    # 同时保留 viewBox 与默认宽高，确保在响应式容器和裸 HTML 中都能完整等比显示
+    return svg.replace(
+        f'viewBox="0 0 {w} {h}"',
+        f'width="{w}" height="{h}" viewBox="0 0 {w} {h}"',
+        1,
+    )
 
 
 def render_qr_pil(content: str, scale: int = 6, border: int = 2) -> Image.Image:

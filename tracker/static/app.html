@@ -159,6 +159,14 @@
             <div class="radar-stats">
               <div class="stat-item"><span class="stat-k" data-i18n="stat_pc">已连电脑副屏</span><span id="stat-lb" class="stat-v">0</span></div>
               <div class="stat-item"><span class="stat-k" data-i18n="stat_phone">已连手机副屏</span><span id="stat-lan" class="stat-v">0</span></div>
+              <div class="stat-item">
+                <span class="stat-k" data-i18n="minimap_mode_label">小地图视角</span>
+                <select id="sel-minimap-mode" class="select-pill" style="padding:3px 8px;font-size:12px;">
+                  <option value="auto" data-i18n="minimap_mode_auto">自动兼容</option>
+                  <option value="north_up" data-i18n="minimap_mode_north_up">固定朝北</option>
+                  <option value="rotating" data-i18n="minimap_mode_rotating">锁定视角</option>
+                </select>
+              </div>
               <div class="automark-row">
                 <div class="automark-info">
                   <span class="stat-k" data-i18n="automark_title">开箱/清怪自动标点</span>
@@ -178,7 +186,7 @@
                   <button id="btn-automark-no" class="btn btn-sm" type="button" data-i18n="btn_confirm_no">忽略</button>
                 </div>
               </div>
-              <div class="mini-guide" data-i18n-html="mini_guide">进入游戏按一次 <b>M</b> 打开大地图锁点，关闭大地图即可跟跑。若雷达圆框偏移请点右上「框选小地图」。</div>
+              <div class="mini-guide" data-i18n-html="mini_guide">进入游戏后自动识别小地图直接锁点（无需按 <b>M</b>，空旷处或需强制重锁时也可按 <b>M</b>）。若雷达圆框偏移请点右上「框选小地图」。</div>
             </div>
           </div>
         </div>

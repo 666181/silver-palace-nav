@@ -10,6 +10,18 @@
     return Math.min(8000, 1000 * Math.pow(2, Math.min(step, 4)));
   }
 
+  // 将 0~360° 朝向展开为连续角度，避免跨正北（355° <-> 5°）时 CSS 过渡反向旋转近一圈
+  function unwrapHeadingDeg(prevDeg, targetDeg) {
+    if (!Number.isFinite(targetDeg)) {
+      return Number.isFinite(prevDeg) ? prevDeg : 0;
+    }
+    if (!Number.isFinite(prevDeg)) {
+      return targetDeg;
+    }
+    const delta = ((((targetDeg - prevDeg) % 360) + 540) % 360) - 180;
+    return prevDeg + delta;
+  }
+
   function computeHudPlacement(opts) {
     const sewerDrawerOpen = Boolean(opts && opts.sewerDrawerOpen);
     const mapAttached = Boolean(opts && opts.mapAttached);
@@ -115,6 +127,7 @@
   const exported = {
     NavController,
     nextReconnectDelayMs,
+    unwrapHeadingDeg,
     computeHudPlacement,
   };
 

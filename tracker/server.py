@@ -30,6 +30,7 @@ from tracker.config import (
     default_minimap_roi,
     ensure_lan_token,
     load_config,
+    normalize_minimap_mode,
     save_config,
 )
 from tracker.lan_utils import (
@@ -45,6 +46,7 @@ from tracker.minimap_tracker import MinimapTracker
 from tracker.mobile_assets import AssetSyncResult, MobileAssetManager
 from tracker.progress_store import ProgressStore, ProgressValidationError
 from tracker.state_machine import NavStateMachine
+from tracker.window_capture import GameWindowCapturer
 
 STATIC_DIR = Path(__file__).parent / "static"
 EXTENSION_DIR = Path(__file__).resolve().parent.parent / "extension"
@@ -185,14 +187,45 @@ def _extract_request_token(request: web.Request) -> str | None:
     return None
 
 
-def _annotate_minimap_jpeg(minimap_bgr: np.ndarray) -> bytes:
-    vis = minimap_bgr.copy()
-    h, w = vis.shape[:2]
-    cx, cy = w // 2, h // 2
-    r = min(w, h) // 2
-    cv2.circle(vis, (cx, cy), int(r * 0.78), (80, 210, 255), 1, cv2.LINE_AA)
-    cv2.circle(vis, (cx, cy), int(r * 0.22), (80, 210, 255), 1, cv2.LINE_AA)
+RADAR_PREVIEW_SIZE = 256
+
+
+def _annotate_minimap_jpeg(minimap_bgr: np.ndarray, size: int = RADAR_PREVIEW_SIZE) -> bytes:
+    """统一缩放小地图预览并绘制清晰内外标定环与中心准星，输出 JPEG 字节。"""
+    h, w = minimap_bgr.shape[:2]
+    if h != size or w != size:
+        interp = cv2.INTER_AREA if max(h, w) > size else cv2.INTER_LINEAR
+        vis = cv2.resize(minimap_bgr, (size, size), interpolation=interp)
+    else:
+        vis = minimap_bgr.copy()
+    cx, cy = size // 2, size // 2
+    r = size // 2
+    ring_thick = 2 if size >= 200 else 1
+    # 内外标定环：0.78R 贴合罗盘内缘，0.22R 避开中心角色箭头
+    cv2.circle(vis, (cx, cy), int(round(r * 0.78)), (80, 210, 255), ring_thick, cv2.LINE_AA)
+    cv2.circle(vis, (cx, cy), int(round(r * 0.22)), (80, 210, 255), ring_thick, cv2.LINE_AA)
+    # 中心微弱十字准星，方便校验小地图圆心对齐
+    tick = max(4, size // 36)
+    cv2.line(vis, (cx - tick, cy), (cx + tick, cy), (140, 225, 255), 1, cv2.LINE_AA)
+    cv2.line(vis, (cx, cy - tick), (cx, cy + tick), (140, 225, 255), 1, cv2.LINE_AA)
     ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return buf.tobytes() if ok else b""
+
+
+def _build_no_frame_jpeg(size: int = RADAR_PREVIEW_SIZE) -> bytes:
+    """生成无抓屏帧时的占位预览图（只编码一次并复用）。"""
+    placeholder = np.zeros((size, size, 3), dtype=np.uint8)
+    cv2.putText(
+        placeholder,
+        "NO FRAME",
+        (int(size * 0.22), int(size * 0.53)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        max(0.6, size / 280.0),
+        (160, 160, 160),
+        2 if size >= 200 else 1,
+        cv2.LINE_AA,
+    )
+    ok, buf = cv2.imencode(".jpg", placeholder, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
     return buf.tobytes() if ok else b""
 
 
@@ -219,13 +252,23 @@ def create_app(
     auto_marker: AutoChestMarker | None = None,
     on_toggle_auto_mark: Callable[[bool], dict[str, Any]] | None = None,
     on_set_language: Callable[[str], str] | None = None,
+    on_set_minimap_mode: Callable[[str], str] | None = None,
+    game_status_getter: Callable[[], dict[str, Any]] | None = None,
 ) -> web.Application:
     app = web.Application()
     # Map WebSocket -> is_loopback
     ws_clients: dict[web.WebSocketResponse, bool] = {}
     control_clients: set[web.WebSocketResponse] = set()
     control_shutdown_task: dict[str, asyncio.Task[None] | None] = {"task": None}
-    latest_frame: dict[str, Any] = {"bgr": None}
+    latest_frame: dict[str, Any] = {
+        "bgr": None,
+        "seq": 0,
+        "etag": '"no-frame"',
+        "cached_bgr": None,
+        "cached_seq": -1,
+        "cached_jpg": b"",
+        "placeholder_jpg": b"",
+    }
     cfg = config or AppConfig()
     worker_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sp-nav-cv")
     last_sent_sig: dict[str, tuple[Any, ...]] = {"sig": ()}
@@ -424,6 +467,7 @@ def create_app(
                 "monitors": [],
                 "monitor_index": cfg.monitor_index,
                 "lan_ips": detect_lan_ipv4_candidates() or ["127.0.0.1"],
+                "game": game_status_getter() if game_status_getter else None,
             }
         st.pop("mini_bgr", None)
         lan = st.get("lan") or {}
@@ -568,6 +612,31 @@ def create_app(
             cfg.language = lang
         await _broadcast_raw(json.dumps({"type": "language_sync", "language": lang}, ensure_ascii=False))
         return web.json_response({"ok": True, "language": lang})
+
+    async def handle_ui_minimap_mode(request: web.Request) -> web.Response:
+        if not _is_loopback(request) or not _is_allowed_origin(request, cfg.port, True):
+            return web.json_response({"ok": False, "error": "Loopback only"}, status=403)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        raw_mode = body.get("mode", "auto") if isinstance(body, dict) else "auto"
+        mode = normalize_minimap_mode(raw_mode)
+        if on_set_minimap_mode is not None:
+            mode = on_set_minimap_mode(mode)
+        else:
+            cfg.minimap_mode = mode
+            set_fn = getattr(state_machine, "set_minimap_mode", None)
+            if callable(set_fn):
+                set_fn(mode)
+        await broadcast_pose(force=True)
+        return web.json_response(
+            {
+                "ok": True,
+                "minimap_mode": mode,
+                "active_mode": state_machine.last_pose.mode,
+            }
+        )
 
     async def handle_auto_mark_undo(request: web.Request) -> web.Response:
         is_lb = _is_loopback(request)
@@ -1087,21 +1156,53 @@ def create_app(
         data["clients_loopback"] = lb_n
         data["clients_lan"] = lan_n
         data["scale"] = round(state_machine.scale, 3) if state_machine.scale else None
+        data["lock_confirmed"] = state_machine.lock_confirmed
+        data["minimap_mode"] = getattr(state_machine, "configured_mode", cfg.minimap_mode)
+        if game_status_getter is not None:
+            data["game"] = game_status_getter()
         return web.json_response(data)
 
     async def handle_frame(request: web.Request) -> web.Response:
         if not _is_lan_authenticated(request):
             return web.Response(status=401, text="Unauthorized")
+        inm = request.headers.get("If-None-Match", "").strip()
         bgr = latest_frame["bgr"]
         if bgr is not None and bgr.size > 0:
-            loop = asyncio.get_running_loop()
-            jpg = await loop.run_in_executor(worker_pool, _annotate_minimap_jpeg, bgr)
-        else:
-            placeholder = np.zeros((160, 160, 3), dtype=np.uint8)
-            cv2.putText(placeholder, "NO FRAME", (22, 86), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (160, 160, 160), 1)
-            ok, buf = cv2.imencode(".jpg", placeholder)
-            jpg = buf.tobytes() if ok else b""
-        return web.Response(body=jpg, content_type="image/jpeg")
+            if bgr is not latest_frame["cached_bgr"]:
+                # 兼容直接写入 latest_frame["bgr"] 的调用路径，确保版本号同步递增
+                if latest_frame["seq"] == latest_frame["cached_seq"] or latest_frame["etag"] == '"no-frame"':
+                    latest_frame["seq"] += 1
+                    latest_frame["etag"] = f'"f-{latest_frame["seq"]}"'
+                etag = str(latest_frame["etag"])
+                if inm and inm == etag:
+                    return web.Response(status=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+                loop = asyncio.get_running_loop()
+                jpg = await loop.run_in_executor(worker_pool, _annotate_minimap_jpeg, bgr)
+                if latest_frame["bgr"] is bgr:
+                    latest_frame["cached_bgr"] = bgr
+                    latest_frame["cached_seq"] = latest_frame["seq"]
+                    latest_frame["cached_jpg"] = jpg
+            else:
+                etag = str(latest_frame["etag"])
+                if inm and inm == etag:
+                    return web.Response(status=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+                jpg = latest_frame["cached_jpg"]
+            return web.Response(
+                body=jpg,
+                content_type="image/jpeg",
+                headers={"ETag": etag, "Cache-Control": "no-cache"},
+            )
+
+        etag = '"no-frame"'
+        if inm and inm == etag:
+            return web.Response(status=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        if not latest_frame["placeholder_jpg"]:
+            latest_frame["placeholder_jpg"] = _build_no_frame_jpeg()
+        return web.Response(
+            body=latest_frame["placeholder_jpg"],
+            content_type="image/jpeg",
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
 
     async def handle_command_http(request: web.Request) -> web.Response:
         is_lb = _is_loopback(request)
@@ -1148,10 +1249,22 @@ def create_app(
                                 loot_bgr = full_bgr[lr.y : lr.y + lr.height, lr.x : lr.x + lr.width]
                                 loot_src_h = fh
 
-                        if need_big:
+                        if need_big and full_bgr is not None:
                             last_big_check = t0
                         if mini_bgr is not None and mini_bgr.size > 0:
-                            latest_frame["bgr"] = mini_bgr
+                            if mini_bgr is not latest_frame["bgr"]:
+                                latest_frame["bgr"] = mini_bgr
+                                latest_frame["seq"] += 1
+                                latest_frame["etag"] = f'"f-{latest_frame["seq"]}"'
+                        elif full_bgr is None and mini_bgr is None:
+                            # 游戏未运行或已最小化：清空过期雷达预览，跳过识别并降低轮询频率省 CPU
+                            if latest_frame["bgr"] is not None:
+                                latest_frame["bgr"] = None
+                                latest_frame["cached_bgr"] = None
+                                latest_frame["cached_jpg"] = b""
+                                latest_frame["etag"] = '"no-frame"'
+                            await asyncio.sleep(0.5)
+                            continue
 
                         await loop.run_in_executor(
                             worker_pool, state_machine.step, full_bgr, mini_bgr, now_ms
@@ -1286,6 +1399,7 @@ def create_app(
     app.router.add_post("/api/ui/switch-monitor", handle_ui_switch_monitor)
     app.router.add_post("/api/ui/auto-mark", handle_ui_auto_mark)
     app.router.add_post("/api/ui/language", handle_ui_language)
+    app.router.add_post("/api/ui/minimap-mode", handle_ui_minimap_mode)
     app.router.add_post("/api/auto-mark/undo", handle_auto_mark_undo)
     app.router.add_post("/api/auto-mark/confirm", handle_auto_mark_confirm)
     app.router.add_post("/api/auto-mark/dismiss", handle_auto_mark_dismiss)
@@ -1364,6 +1478,7 @@ class NavEngineService:
         self._cfg_lock = threading.Lock()
         self._lan_lock = threading.Lock()
         self._capturer: ScreenCapturer | None = None
+        self._game_capturer: GameWindowCapturer | None = None
         self._roi: RoiRect | None = None
         self._big_matcher: BigMapMatcher | None = None
         self._mini_tracker: MinimapTracker | None = None
@@ -1465,7 +1580,9 @@ class NavEngineService:
                         return
                     with self._cfg_lock:
                         self.cfg.minimap_scale = round(scale, 4)
-                        self.cfg.minimap_mode = mode
+                        # auto 模式下保持配置为 auto，不锁死为单次标定结果，便于游戏内切换视角模式后继续自动适配
+                        if self.cfg.minimap_mode != "auto":
+                            self.cfg.minimap_mode = mode
                         save_config(self.cfg, self.config_path)
 
                 self._sm = NavStateMachine(
@@ -1478,6 +1595,36 @@ class NavEngineService:
                 if is_replay:
                     assert self._replay_bigmap and self._replay_gameplay
                     provider: Any = ReplayProvider(self._replay_bigmap, self._replay_gameplay)
+                elif self.cfg.capture_mode == "game_window":
+                    self._game_capturer = GameWindowCapturer(process_name=self.cfg.game_process_name)
+                    self._roi = self.cfg.minimap_roi
+
+                    def game_window_provider(
+                        need_big: bool,
+                    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, int]:
+                        with self._cap_lock:
+                            gcap = self._game_capturer
+                            custom_roi = self._roi
+                        if gcap is None:
+                            return (None, None, None, 0)
+                        want_loot = (
+                            self.auto_marker.enabled
+                            and self.auto_marker.detector_ready
+                            and self._sm is not None
+                            and (
+                                self._sm.state == "tracking"
+                                or (self._sm.state == "lost" and self.auto_marker.has_recent_pose(time.monotonic()))
+                            )
+                        )
+                        return gcap.grab_bundle(
+                            custom_roi=custom_roi,
+                            need_big=need_big,
+                            want_loot=want_loot,
+                            loot_roi_fn=default_loot_roi,
+                            default_roi_fn=default_minimap_roi,
+                        )
+
+                    provider = game_window_provider
                 else:
                     self._capturer = ScreenCapturer(monitor_index=self.cfg.monitor_index)
                     mon_w, mon_h = self._capturer.monitor_size()
@@ -1536,6 +1683,8 @@ class NavEngineService:
                     auto_marker=self.auto_marker,
                     on_toggle_auto_mark=self._toggle_auto_mark_from_ui,
                     on_set_language=self._set_language_from_ui,
+                    on_set_minimap_mode=self.set_minimap_mode,
+                    game_status_getter=self.get_game_status,
                 )
 
                 async def _boot() -> None:
@@ -1580,6 +1729,9 @@ class NavEngineService:
                     if self._capturer is not None:
                         self._capturer.close()
                         self._capturer = None
+                    if self._game_capturer is not None:
+                        self._game_capturer.close()
+                        self._game_capturer = None
                 loop.close()
                 self._stopped.set()
 
@@ -1708,8 +1860,49 @@ class NavEngineService:
         if self._sm is not None:
             self._sm.handle_command("recalibrate_scale")
 
+    def get_game_status(self) -> dict[str, Any]:
+        with self._cap_lock:
+            gcap = self._game_capturer
+            cap = self._capturer
+        if gcap is not None:
+            return gcap.get_status()
+        if cap is not None:
+            mw, mh = cap.monitor_size()
+            return {
+                "capture_mode": "monitor",
+                "process_name": self.cfg.game_process_name,
+                "running": True,
+                "attached": True,
+                "minimized": False,
+                "hwnd": None,
+                "width": mw,
+                "height": mh,
+                "title": "",
+                "error": None,
+            }
+        return {
+            "capture_mode": "replay",
+            "process_name": self.cfg.game_process_name,
+            "running": True,
+            "attached": True,
+            "minimized": False,
+            "hwnd": None,
+            "width": 0,
+            "height": 0,
+            "title": "",
+            "error": None,
+        }
+
     def switch_monitor(self, monitor_index: int) -> None:
         target_idx = int(monitor_index)
+        with self._cap_lock:
+            is_game_mode = self._game_capturer is not None
+        if is_game_mode:
+            # 后台窗口采集模式自动跟随游戏进程窗口，记录显示器偏好供 ROI 兜底使用
+            with self._cfg_lock:
+                self.cfg.monitor_index = target_idx
+                save_config(self.cfg, self.config_path)
+            return
         # Create and verify new capturer FIRST so failure never kills active capture.
         new_cap = ScreenCapturer(monitor_index=target_idx)
         mon_w, mon_h = new_cap.monitor_size()
@@ -1745,12 +1938,19 @@ class NavEngineService:
         prog = self.progress_store.get_snapshot(surface_ids=surf_ids if surf_ids else None)
         mini_bgr = self._app[LATEST_FRAME_KEY]["bgr"] if self._app is not None else None
         with self._cap_lock:
-            backend = self._capturer.backend_name if self._capturer is not None else "replay"
+            if self._game_capturer is not None:
+                backend = self._game_capturer.backend_name
+            elif self._capturer is not None:
+                backend = self._capturer.backend_name
+            else:
+                backend = "replay"
         return {
             "ready": self.is_ready,
             "pose": pose,
             "scale": round(self._sm.scale, 3) if (self._sm and self._sm.scale) else None,
+            "lock_confirmed": bool(self._sm.lock_confirmed) if self._sm else False,
             "backend": backend,
+            "game": self.get_game_status(),
             "clients_loopback": lb_n,
             "clients_lan": lan_n,
             "surface_collected_count": prog["surface_collected_count"] if surf_ids else 0,
@@ -1760,6 +1960,7 @@ class NavEngineService:
             "lan": self.get_lan_status(),
             "auto_mark": self.auto_marker.get_status(),
             "language": self.cfg.language,
+            "minimap_mode": self.cfg.minimap_mode,
             "mini_bgr": mini_bgr,
         }
 
@@ -1800,6 +2001,16 @@ class NavEngineService:
             self.cfg.language = lang
             save_config(self.cfg, self.config_path)
         return lang
+
+    def set_minimap_mode(self, mode: str) -> str:
+        """持久化并实时切换小地图视角模式（auto / north_up / rotating）。"""
+        norm = normalize_minimap_mode(mode)
+        with self._cfg_lock:
+            self.cfg.minimap_mode = norm
+            save_config(self.cfg, self.config_path)
+        if self._sm is not None:
+            self._sm.set_minimap_mode(norm)
+        return norm
 
     def _get_control_state_for_web(self) -> dict[str, Any]:
         from tracker.capture import list_monitors
@@ -1941,7 +2152,8 @@ def main() -> None:
         if is_replay:
             return
         cfg.minimap_scale = round(scale, 4)
-        cfg.minimap_mode = mode
+        if cfg.minimap_mode != "auto":
+            cfg.minimap_mode = mode
         save_config(cfg, args.config)
         print(f"[白银之城导航] 已自动标定小地图比例 scale={cfg.minimap_scale} ({mode}) 并写入 {args.config}")
 
@@ -1949,10 +2161,36 @@ def main() -> None:
     auto_marker = AutoChestMarker(enabled=cfg.auto_mark_chests)
 
     capturer: ScreenCapturer | None = None
+    game_capturer: GameWindowCapturer | None = None
     if is_replay:
         assert args.replay_bigmap is not None and args.replay_gameplay is not None
         provider: Any = ReplayProvider(args.replay_bigmap, args.replay_gameplay)
         print("[白银之城导航] 已进入实机截图回放模式")
+    elif cfg.capture_mode == "game_window":
+        game_capturer = GameWindowCapturer(process_name=cfg.game_process_name)
+        print(f"[白银之城导航] 后台窗口采集模式：等待游戏进程 {cfg.game_process_name} 启动...")
+
+        def game_cli_provider(
+            need_big: bool,
+        ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, int]:
+            assert game_capturer is not None
+            want_loot = (
+                auto_marker.enabled
+                and auto_marker.detector_ready
+                and (
+                    sm.state == "tracking"
+                    or (sm.state == "lost" and auto_marker.has_recent_pose(time.monotonic()))
+                )
+            )
+            return game_capturer.grab_bundle(
+                custom_roi=cfg.minimap_roi,
+                need_big=need_big,
+                want_loot=want_loot,
+                loot_roi_fn=default_loot_roi,
+                default_roi_fn=default_minimap_roi,
+            )
+
+        provider = game_cli_provider
     else:
         capturer = ScreenCapturer(monitor_index=cfg.monitor_index)
         mon_w, mon_h = capturer.monitor_size()
@@ -2016,6 +2254,7 @@ def main() -> None:
         lan_status_getter=lambda: {"enabled": bool(args.lan), "lan_ip": primary_ip if args.lan else None},
         auto_marker=auto_marker,
         on_toggle_auto_mark=toggle_auto_mark_cli,
+        game_status_getter=(game_capturer.get_status if game_capturer is not None else None),
     )
     print(f"[白银之城导航] 电脑副屏地图（100%原版Gucia）：http://127.0.0.1:{port}/gucia/")
     print(f"[白银之城导航] 调试面板：http://127.0.0.1:{port}/debug")
@@ -2030,6 +2269,8 @@ def main() -> None:
     finally:
         if capturer is not None:
             capturer.close()
+        if game_capturer is not None:
+            game_capturer.close()
 
 
 if __name__ == "__main__":

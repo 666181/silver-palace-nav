@@ -10,6 +10,7 @@
   let leafletRef = null;
   let mapInstance = null;
   let playerMarker = null;
+  let renderedHeadingDeg = null;
   let trailGroup = null;
   let hookedLeaflet = false;
   let lastTrailSignature = "";
@@ -102,9 +103,10 @@
       playerMarker.addTo(mapInstance);
     }
     playerMarker.setLatLng([pose.lat, pose.lng]);
+    renderedHeadingDeg = core.unwrapHeadingDeg(renderedHeadingDeg, pose.heading);
     const el = playerMarker.getElement();
     if (el) {
-      updateArrowInPlace(el, pose.heading, inactive);
+      updateArrowInPlace(el, renderedHeadingDeg, inactive);
     }
 
     // Only rebuild Leaflet trail polylines when trail points actually changed.
