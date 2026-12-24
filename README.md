@@ -1,4 +1,4 @@
-# 《白银之城》一体化副屏导航（电脑副屏 + 手机无线副屏）
+# 白银之城实时地图导航 · Silver Palace Navigator
 
 **简体中文** | [English](README_EN.md) | [日本語](README_JA.md)
 
