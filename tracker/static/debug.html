@@ -49,7 +49,7 @@
   </div>
   <script>
     const STATE_TEXT = {
-      idle: "等待开一次大地图 (M) 锁点",
+      idle: "等待自动识别小地图锁点（也可按 M 速锁）",
       locking: "正在识别游戏大地图...",
       calibrating: "正在标定小地图比例...",
       tracking: "已锁定 · 实时跟跑中",
@@ -111,7 +111,8 @@
         }
         document.getElementById("xy").textContent = `${d.x}, ${d.y}`;
         document.getElementById("latlng").textContent = `${d.lng} · ${d.lat}`;
-        document.getElementById("heading").textContent = `${d.heading}° (${d.mode})`;
+        const modeLabel = d.mode === "rotating" ? "锁定视角" : "固定朝北";
+        document.getElementById("heading").textContent = `${d.heading}° (${modeLabel} / 配置:${d.minimap_mode || d.mode})`;
         document.getElementById("conf").textContent = `${(d.confidence * 100).toFixed(1)}%`;
         document.getElementById("scale").textContent = d.scale ?? "待标定";
         document.getElementById("clients").textContent = d.clients ?? 0;

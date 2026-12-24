@@ -437,10 +437,36 @@ class SilverPalaceDesktopApp:
         self.lbl_scale = tk.Label(
             prev_meta, text="小地图比例：待自动标定", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)
         )
-        self.lbl_scale.pack(anchor="w", pady=(0, 8))
+        self.lbl_scale.pack(anchor="w", pady=(0, 6))
+
+        mode_row = tk.Frame(prev_meta, bg=CARD)
+        mode_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            mode_row, text="小地图模式：", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)
+        ).pack(side=tk.LEFT)
+        self._mode_label_to_val = {
+            "自动兼容": "auto",
+            "固定朝北": "north_up",
+            "锁定视角": "rotating",
+        }
+        self._mode_val_to_label = {v: k for k, v in self._mode_label_to_val.items()}
+        self.var_minimap_mode = tk.StringVar(
+            value=self._mode_val_to_label.get(self.service.cfg.minimap_mode, "自动兼容")
+        )
+        self.cb_minimap_mode = ttk.Combobox(
+            mode_row,
+            textvariable=self.var_minimap_mode,
+            values=list(self._mode_label_to_val.keys()),
+            state="readonly",
+            width=9,
+            style="Dark.TCombobox",
+        )
+        self.cb_minimap_mode.pack(side=tk.LEFT, padx=(4, 0))
+        self.cb_minimap_mode.bind("<<ComboboxSelected>>", self._on_switch_minimap_mode)
+
         tk.Label(
             prev_meta,
-            text="使用方法：\n1. 点左上打开浏览器或手机扫码\n2. 进游戏按一次 M 打开大地图\n3. 关闭大地图即可自动跟跑",
+            text="使用方法：\n1. 点左上打开浏览器或手机扫码\n2. 进游戏自动识别小地图直接锁点\n3. 如在空旷处未锁可按 M 快速重锁",
             bg=CARD, fg=MUTED, justify=tk.LEFT, font=("Microsoft YaHei UI", 8),
         ).pack(anchor="w")
 
@@ -531,7 +557,14 @@ class SilverPalaceDesktopApp:
             text=f"已连设备：本机 {snap['clients_loopback']} · 手机 {snap['clients_lan']}"
         )
         sc = snap["scale"]
-        self.lbl_scale.configure(text=f"小地图比例：{sc}x" if sc else "小地图比例：待自动标定")
+        active_mode = str(pose.get("mode", "north_up"))
+        mode_tag = "锁定视角" if active_mode == "rotating" else "固定朝北"
+        self.lbl_scale.configure(
+            text=f"小地图比例：{sc}x · {mode_tag}" if sc else f"小地图比例：待自动标定 · {mode_tag}"
+        )
+        cfg_mode_lbl = self._mode_val_to_label.get(str(snap.get("minimap_mode", "auto")), "自动兼容")
+        if self.var_minimap_mode.get() != cfg_mode_lbl:
+            self.var_minimap_mode.set(cfg_mode_lbl)
 
         # 按当前 DPI 倍率渲染高清小地图预览与二维码，避免高缩放下糊图或裁切
         mini_px = self._s(160)
@@ -610,6 +643,13 @@ class SilverPalaceDesktopApp:
             self.refresh_ui_once()
         except Exception as exc:
             messagebox.showerror("切换网卡失败", str(exc))
+
+    def _on_switch_minimap_mode(self, _evt: Any = None) -> None:
+        lbl = self.var_minimap_mode.get().strip()
+        mode = self._mode_label_to_val.get(lbl, "auto")
+        self.service.set_minimap_mode(mode)
+        self._set_footer_msg(f"小地图视角模式已切换为「{lbl}」")
+        self.refresh_ui_once()
 
     def _on_copy_lan_url(self) -> None:
         lan = self.service.get_lan_status()

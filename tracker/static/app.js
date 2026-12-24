@@ -155,7 +155,12 @@
     // Radar stats
     $("stat-lb").textContent = t("stat_unit", { n: st.clients_loopback || 0 });
     $("stat-lan").textContent = t("stat_unit", { n: st.clients_lan || 0 });
-    $("radar-scale").textContent = st.scale ? t("radar_scale_fmt", { scale: st.scale }) : t("radar_scale_pending");
+    const activeModeTag = pose.mode === "rotating" ? t("minimap_mode_rotating") : t("minimap_mode_north_up");
+    const scaleBase = st.scale ? t("radar_scale_fmt", { scale: st.scale }) : t("radar_scale_pending");
+    $("radar-scale").textContent = `${scaleBase} · ${activeModeTag}`;
+    if ($("sel-minimap-mode") && st.minimap_mode && $("sel-minimap-mode").value !== st.minimap_mode) {
+      $("sel-minimap-mode").value = st.minimap_mode;
+    }
 
     // Auto-mark status
     const am = st.auto_mark || { enabled: true, ready: true, count: 0, can_undo: false, last_event: null, pending_confirm: null };
@@ -365,6 +370,18 @@
       .then(() => showToast(t("toast_monitor_switched", { idx })))
       .catch((e) => showToast(e.message));
   };
+
+  if ($("sel-minimap-mode")) {
+    $("sel-minimap-mode").onchange = () => {
+      const mode = $("sel-minimap-mode").value;
+      postJson("/api/ui/minimap-mode", { mode })
+        .then(() => {
+          const lbl = t(`minimap_mode_${mode}`);
+          showToast(t("toast_minimap_mode_changed", { mode: lbl }));
+        })
+        .catch((e) => showToast(e.message));
+    };
+  }
 
   $("btn-export").onclick = () => {
     window.location.href = "/api/progress/export";

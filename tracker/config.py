@@ -30,12 +30,23 @@ class RoiRect:
         )
 
 
+VALID_MINIMAP_MODES = ("auto", "north_up", "rotating")
+
+
+def normalize_minimap_mode(raw: Any, default: str = "auto") -> str:
+    """规范化小地图视角模式：支持 auto（自动兼容）、north_up（固定朝北）、rotating（锁定玩家视角）。"""
+    val = str(raw or "").strip().lower()
+    if val in VALID_MINIMAP_MODES:
+        return val
+    return default
+
+
 @dataclass
 class AppConfig:
     monitor_index: int = 1
     minimap_roi: RoiRect | None = None
     minimap_scale: float | None = None
-    minimap_mode: str = "north_up"
+    minimap_mode: str = "auto"
     track_hz: float = 8.0
     confidence_threshold: float = 0.42
     max_jump_px: float = 180.0
@@ -88,7 +99,7 @@ def load_config(path: Path) -> AppConfig:
         minimap_scale=(
             float(raw["minimap_scale"]) if raw.get("minimap_scale") is not None else None
         ),
-        minimap_mode=str(raw.get("minimap_mode", "north_up")),
+        minimap_mode=normalize_minimap_mode(raw.get("minimap_mode", "auto")),
         track_hz=float(raw.get("track_hz", 8.0)),
         confidence_threshold=float(raw.get("confidence_threshold", 0.42)),
         max_jump_px=float(raw.get("max_jump_px", 180.0)),

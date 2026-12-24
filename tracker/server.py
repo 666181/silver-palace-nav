@@ -30,6 +30,7 @@ from tracker.config import (
     default_minimap_roi,
     ensure_lan_token,
     load_config,
+    normalize_minimap_mode,
     save_config,
 )
 from tracker.lan_utils import (
@@ -251,6 +252,7 @@ def create_app(
     auto_marker: AutoChestMarker | None = None,
     on_toggle_auto_mark: Callable[[bool], dict[str, Any]] | None = None,
     on_set_language: Callable[[str], str] | None = None,
+    on_set_minimap_mode: Callable[[str], str] | None = None,
     game_status_getter: Callable[[], dict[str, Any]] | None = None,
 ) -> web.Application:
     app = web.Application()
@@ -610,6 +612,31 @@ def create_app(
             cfg.language = lang
         await _broadcast_raw(json.dumps({"type": "language_sync", "language": lang}, ensure_ascii=False))
         return web.json_response({"ok": True, "language": lang})
+
+    async def handle_ui_minimap_mode(request: web.Request) -> web.Response:
+        if not _is_loopback(request) or not _is_allowed_origin(request, cfg.port, True):
+            return web.json_response({"ok": False, "error": "Loopback only"}, status=403)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        raw_mode = body.get("mode", "auto") if isinstance(body, dict) else "auto"
+        mode = normalize_minimap_mode(raw_mode)
+        if on_set_minimap_mode is not None:
+            mode = on_set_minimap_mode(mode)
+        else:
+            cfg.minimap_mode = mode
+            set_fn = getattr(state_machine, "set_minimap_mode", None)
+            if callable(set_fn):
+                set_fn(mode)
+        await broadcast_pose(force=True)
+        return web.json_response(
+            {
+                "ok": True,
+                "minimap_mode": mode,
+                "active_mode": state_machine.last_pose.mode,
+            }
+        )
 
     async def handle_auto_mark_undo(request: web.Request) -> web.Response:
         is_lb = _is_loopback(request)
@@ -1130,6 +1157,7 @@ def create_app(
         data["clients_lan"] = lan_n
         data["scale"] = round(state_machine.scale, 3) if state_machine.scale else None
         data["lock_confirmed"] = state_machine.lock_confirmed
+        data["minimap_mode"] = getattr(state_machine, "configured_mode", cfg.minimap_mode)
         if game_status_getter is not None:
             data["game"] = game_status_getter()
         return web.json_response(data)
@@ -1371,6 +1399,7 @@ def create_app(
     app.router.add_post("/api/ui/switch-monitor", handle_ui_switch_monitor)
     app.router.add_post("/api/ui/auto-mark", handle_ui_auto_mark)
     app.router.add_post("/api/ui/language", handle_ui_language)
+    app.router.add_post("/api/ui/minimap-mode", handle_ui_minimap_mode)
     app.router.add_post("/api/auto-mark/undo", handle_auto_mark_undo)
     app.router.add_post("/api/auto-mark/confirm", handle_auto_mark_confirm)
     app.router.add_post("/api/auto-mark/dismiss", handle_auto_mark_dismiss)
@@ -1551,7 +1580,9 @@ class NavEngineService:
                         return
                     with self._cfg_lock:
                         self.cfg.minimap_scale = round(scale, 4)
-                        self.cfg.minimap_mode = mode
+                        # auto 模式下保持配置为 auto，不锁死为单次标定结果，便于游戏内切换视角模式后继续自动适配
+                        if self.cfg.minimap_mode != "auto":
+                            self.cfg.minimap_mode = mode
                         save_config(self.cfg, self.config_path)
 
                 self._sm = NavStateMachine(
@@ -1652,6 +1683,7 @@ class NavEngineService:
                     auto_marker=self.auto_marker,
                     on_toggle_auto_mark=self._toggle_auto_mark_from_ui,
                     on_set_language=self._set_language_from_ui,
+                    on_set_minimap_mode=self.set_minimap_mode,
                     game_status_getter=self.get_game_status,
                 )
 
@@ -1928,6 +1960,7 @@ class NavEngineService:
             "lan": self.get_lan_status(),
             "auto_mark": self.auto_marker.get_status(),
             "language": self.cfg.language,
+            "minimap_mode": self.cfg.minimap_mode,
             "mini_bgr": mini_bgr,
         }
 
@@ -1968,6 +2001,16 @@ class NavEngineService:
             self.cfg.language = lang
             save_config(self.cfg, self.config_path)
         return lang
+
+    def set_minimap_mode(self, mode: str) -> str:
+        """持久化并实时切换小地图视角模式（auto / north_up / rotating）。"""
+        norm = normalize_minimap_mode(mode)
+        with self._cfg_lock:
+            self.cfg.minimap_mode = norm
+            save_config(self.cfg, self.config_path)
+        if self._sm is not None:
+            self._sm.set_minimap_mode(norm)
+        return norm
 
     def _get_control_state_for_web(self) -> dict[str, Any]:
         from tracker.capture import list_monitors
@@ -2109,7 +2152,8 @@ def main() -> None:
         if is_replay:
             return
         cfg.minimap_scale = round(scale, 4)
-        cfg.minimap_mode = mode
+        if cfg.minimap_mode != "auto":
+            cfg.minimap_mode = mode
         save_config(cfg, args.config)
         print(f"[白银之城导航] 已自动标定小地图比例 scale={cfg.minimap_scale} ({mode}) 并写入 {args.config}")
 

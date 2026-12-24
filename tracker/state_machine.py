@@ -8,7 +8,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
-from tracker.config import AppConfig, px_to_leaflet
+from tracker.config import AppConfig, normalize_minimap_mode, px_to_leaflet
 from tracker.minimap_tracker import extract_center_heading
 
 
@@ -78,7 +78,10 @@ class NavStateMachine:
         self._heading: float = 0.0
         self._has_heading: bool = False
         self._confidence: float = 0.0
-        self._mode: str = config.minimap_mode
+        self._configured_mode: str = normalize_minimap_mode(config.minimap_mode)
+        self._mode: str = "rotating" if self._configured_mode == "rotating" else "north_up"
+        self._map_rot_deg: float = 0.0
+        self._zero_rot_streak: int = 0
         self._scale: float | None = config.minimap_scale
 
         # Big-map lock confirmation buffer
@@ -91,8 +94,14 @@ class NavStateMachine:
         self._last_mini_thumb: np.ndarray | None = None
         self._last_failed_big_thumb: np.ndarray | None = None
 
-        # Consecutive miss counter
+        # 免按 M 键全局小地图直接锁点状态（冷却、失败去重与中等置信度 2 帧确认）
+        self._last_global_mini_ms: int = -10_000
+        self._last_failed_global_thumb: np.ndarray | None = None
+        self._global_candidate_xy: tuple[float, float] | None = None
+
+        # Consecutive miss counters
         self._miss_count: int = 0
+        self._calibrate_misses: int = 0
         self._last_pose: PoseMessage = self._make_pose(0)
 
     @property
@@ -109,6 +118,33 @@ class NavStateMachine:
     def scale(self) -> float | None:
         with self._lock:
             return self._scale
+
+    @property
+    def configured_mode(self) -> str:
+        """返回用户配置的小地图视角模式偏好（auto / north_up / rotating）。"""
+        with self._lock:
+            return self._configured_mode
+
+    @property
+    def map_rot_deg(self) -> float:
+        """返回旋转小地图当前的画面旋转角（0=正北朝上，90=正东朝上）。"""
+        with self._lock:
+            return self._map_rot_deg
+
+    def set_minimap_mode(self, mode: str) -> str:
+        """运行时切换小地图视角模式（auto / north_up / rotating），立即生效无需重启。"""
+        with self._lock:
+            norm = normalize_minimap_mode(mode)
+            self._configured_mode = norm
+            if norm == "north_up":
+                self._mode = "north_up"
+                self._map_rot_deg = 0.0
+            elif norm == "rotating":
+                self._mode = "rotating"
+            self._zero_rot_streak = 0
+            self._last_mini_thumb = None
+            self._make_pose(self._last_pose.timestamp)
+            return norm
 
     @property
     def lock_confirmed(self) -> bool:
@@ -200,44 +236,42 @@ class NavStateMachine:
                 self._lock_confirmed = False
                 self._bigmap_holding = False
                 self._last_failed_big_thumb = None
+                self._last_failed_global_thumb = None
+                self._global_candidate_xy = None
                 self._state = "idle"
                 self._make_pose(self._last_pose.timestamp)
             elif action == "recalibrate_scale":
                 self._scale = None
                 self._last_mini_thumb = None
+                self._calibrate_misses = 0
                 if self._state == "tracking":
                     self._state = "calibrating"
                 self._make_pose(self._last_pose.timestamp)
 
     def _call_calibrate(self, minimap_bgr: np.ndarray) -> Any:
+        hint = self._map_rot_deg if self._mode == "rotating" else self._heading
         try:
             return self._mini.calibrate(
-                minimap_bgr, self._x, self._y, mode=self._mode, hint_heading=self._heading
+                minimap_bgr, self._x, self._y, mode=self._configured_mode, hint_heading=hint
             )
         except TypeError:
             return self._mini.calibrate(minimap_bgr, self._x, self._y)
 
-    def _try_calibrate_and_track(self, minimap_bgr: np.ndarray) -> None:
-        cal = self._call_calibrate(minimap_bgr)
-        if cal is not None and cal.success:
-            self._scale = cal.scale
-            self._mode = cal.mode
-            self._x = cal.map_x
-            self._y = cal.map_y
-            if getattr(cal, "heading_deg", None) is not None:
-                self._heading = cal.heading_deg
-                self._has_heading = True
-            self._confidence = cal.confidence
-            self._miss_count = 0
-            self._bigmap_holding = False
-            self._last_mini_thumb = None
-            self._state = "tracking"
-            if self._on_scale_calibrated:
-                self._on_scale_calibrated(cal.scale, cal.mode)
-            return
-
-        if self._scale is not None:
-            res = self._mini.track(
+    def _call_track(self, minimap_bgr: np.ndarray) -> Any:
+        allow_auto = self._configured_mode == "auto"
+        try:
+            return self._mini.track(
+                minimap_bgr,
+                self._x,
+                self._y,
+                scale=self._scale,
+                mode=self._mode,
+                prev_heading=self._heading,
+                prev_map_rot=self._map_rot_deg,
+                allow_auto_rotate=allow_auto,
+            )
+        except TypeError:
+            return self._mini.track(
                 minimap_bgr,
                 self._x,
                 self._y,
@@ -245,21 +279,132 @@ class NavStateMachine:
                 mode=self._mode,
                 prev_heading=self._heading,
             )
+
+    def _try_global_minimap_lock(self, minimap_bgr: np.ndarray, now_ms: int) -> bool:
+        """在 idle/lost/calibrating 状态下尝试免按 M 键直接用小地图全图锁点（支持传送后自动找回）。"""
+        locate_fn = getattr(self._mini, "locate_global", None)
+        if not callable(locate_fn):
+            return False
+
+        mini_thumb = _gray_thumb(minimap_bgr, (48, 48))
+        thumb_diff = (
+            float(np.mean(cv2.absdiff(mini_thumb, self._last_failed_global_thumb)))
+            if (mini_thumb is not None and self._last_failed_global_thumb is not None)
+            else None
+        )
+        # 若画面与上次失败帧几乎完全静止（< 0.8），直接跳过；
+        # 若发生大幅场景切换（>= 12.0，例如传送加载画面刚结束切回游戏），缩短冷却到 300ms 立即抢锁
+        if thumb_diff is not None and thumb_diff < 0.8:
+            return False
+        cooldown_ms = 300 if (thumb_diff is not None and thumb_diff >= 12.0) else 1200
+        if self._last_global_mini_ms >= 0 and (now_ms - self._last_global_mini_ms) < cooldown_ms:
+            return False
+
+        self._last_global_mini_ms = now_ms
+        gm = locate_fn(minimap_bgr, scale=self._scale, mode=self._configured_mode)
+        if gm is None or not getattr(gm, "matched", False):
+            self._global_candidate_xy = None
+            if mini_thumb is not None:
+                self._last_failed_global_thumb = mini_thumb
+            return False
+
+        self._last_failed_global_thumb = None
+        # 超高置信度且全图唯一峰（conf>=0.68 且 margin>=0.14）直接单帧秒锁；
+        # 中等置信度要求连续 2 帧坐标一致（< 55px）再锁定，严防过场/室内误锁
+        high_conf_instant = float(gm.confidence) >= 0.68 and float(getattr(gm, "margin", 0.0)) >= 0.14
+        confirmed = high_conf_instant
+        if not confirmed:
+            if self._global_candidate_xy is not None:
+                dist = math.hypot(gm.map_x - self._global_candidate_xy[0], gm.map_y - self._global_candidate_xy[1])
+                if dist < 55.0:
+                    confirmed = True
+            if not confirmed:
+                self._global_candidate_xy = (gm.map_x, gm.map_y)
+                # 允许下一帧快速完成第 2 帧复核，不等满 1.2s
+                self._last_global_mini_ms = now_ms - 950
+                return False
+
+        prev_scale = self._scale
+        self._global_candidate_xy = None
+        self._x = float(gm.map_x)
+        self._y = float(gm.map_y)
+        self._scale = float(gm.scale)
+        self._mode = "rotating" if gm.mode == "rotating" else "north_up"
+        self._map_rot_deg = float(getattr(gm, "map_rot_deg", 0.0) % 360.0) if self._mode == "rotating" else 0.0
+        self._zero_rot_streak = 0
+        if getattr(gm, "heading_deg", None) is not None:
+            self._heading = float(gm.heading_deg % 360.0)
+            self._has_heading = True
+        self._confidence = float(gm.confidence)
+        self._miss_count = 0
+        self._calibrate_misses = 0
+        self._bigmap_holding = False
+        self._manual_bigmap_requested = False
+        self._last_mini_thumb = mini_thumb
+        self._state = "tracking"
+        if self._on_scale_calibrated and (prev_scale is None or abs(prev_scale - self._scale) > 0.03):
+            self._on_scale_calibrated(self._scale, self._mode)
+        return True
+
+    def _try_calibrate_and_track(self, minimap_bgr: np.ndarray, now_ms: int | None = None) -> None:
+        cal = self._call_calibrate(minimap_bgr)
+        if cal is not None and cal.success:
+            self._scale = cal.scale
+            self._mode = "rotating" if cal.mode == "rotating" else "north_up"
+            self._map_rot_deg = float(getattr(cal, "map_rot_deg", 0.0) % 360.0) if self._mode == "rotating" else 0.0
+            self._zero_rot_streak = 0
+            self._x = cal.map_x
+            self._y = cal.map_y
+            if getattr(cal, "heading_deg", None) is not None:
+                self._heading = cal.heading_deg
+                self._has_heading = True
+            self._confidence = cal.confidence
+            self._miss_count = 0
+            self._calibrate_misses = 0
+            self._bigmap_holding = False
+            self._last_mini_thumb = None
+            self._state = "tracking"
+            if self._on_scale_calibrated:
+                self._on_scale_calibrated(cal.scale, self._mode)
+            return
+
+        if self._scale is not None:
+            res = self._call_track(minimap_bgr)
             if res.valid:
                 self._x = res.map_x
                 self._y = res.map_y
+                res_mode = getattr(res, "used_mode", self._mode)
+                if self._configured_mode == "auto" and res_mode in ("north_up", "rotating"):
+                    self._mode = res_mode
+                self._map_rot_deg = (
+                    float(getattr(res, "map_rot_deg", self._map_rot_deg) % 360.0)
+                    if self._mode == "rotating"
+                    else 0.0
+                )
+                self._zero_rot_streak = 0
                 if res.heading_deg is not None:
                     self._heading = res.heading_deg
                     self._has_heading = True
                 self._confidence = res.confidence
                 self._miss_count = 0
+                self._calibrate_misses = 0
                 self._bigmap_holding = False
                 self._last_mini_thumb = None
                 self._state = "tracking"
                 return
 
+        # 局部标定失败：可能是点击大地图传送后进入了加载黑屏，或落地位置已远离传送前旧锚点
+        self._calibrate_misses += 1
         self._state = "calibrating"
         self._confidence = cal.confidence if cal is not None else 0.0
+        # 连续 2 帧局部标定失败即放行全图直接锁点；超过 5 帧（如加载过场中）转为 lost 以便加载结束后立即恢复
+        if now_ms is not None and self._calibrate_misses >= 2:
+            if self._try_global_minimap_lock(minimap_bgr, now_ms):
+                return
+        if self._calibrate_misses >= 5:
+            self._state = "lost"
+            self._miss_count = 5
+            self._last_failed_global_thumb = None
 
     def step(
         self,
@@ -333,7 +478,8 @@ class NavStateMachine:
                         if self._lock_confirmed and minimap_bgr is not None:
                             self._candidate_xy = None
                             self._lock_confirmed = False
-                            self._try_calibrate_and_track(minimap_bgr)
+                            self._calibrate_misses = 0
+                            self._try_calibrate_and_track(minimap_bgr, now_ms=now_ms)
                             return self._make_pose(now_ms)
                         self._candidate_xy = None
                         self._lock_confirmed = False
@@ -344,7 +490,7 @@ class NavStateMachine:
             # 2. If waiting for minimap calibration after lock.
             if self._state == "calibrating":
                 if minimap_bgr is not None:
-                    self._try_calibrate_and_track(minimap_bgr)
+                    self._try_calibrate_and_track(minimap_bgr, now_ms=now_ms)
                 return self._make_pose(now_ms)
 
             # 3. Local minimap tracking (also supports passive recovery from LOST outdoors).
@@ -358,25 +504,29 @@ class NavStateMachine:
                     and self._last_mini_thumb is not None
                     and float(np.mean(cv2.absdiff(mini_thumb, self._last_mini_thumb))) < 1.8
                 ):
-                    # 玩家原地转身时整张小地图缩略图差异极小，跳过模板匹配但仍轻量刷新中心朝向
-                    if self._mode == "north_up":
-                        est_fn = getattr(self._mini, "estimate_heading", None)
-                        if callable(est_fn):
+                    # 玩家原地转身（含固定朝北与镜头静止时的旋转模式）时跳过模板匹配但轻量刷新中心朝向
+                    est_fn = getattr(self._mini, "estimate_heading", None)
+                    if callable(est_fn):
+                        try:
+                            still_heading = est_fn(
+                                minimap_bgr,
+                                self._x,
+                                self._y,
+                                self._scale,
+                                mode=self._mode,
+                                map_rot_deg=self._map_rot_deg,
+                            )
+                        except TypeError:
                             still_heading = est_fn(minimap_bgr, self._x, self._y, self._scale)
-                        else:
-                            still_heading = extract_center_heading(minimap_bgr)
-                        if still_heading is not None:
-                            self._update_heading(still_heading)
+                    elif self._mode == "north_up":
+                        still_heading = extract_center_heading(minimap_bgr)
+                    else:
+                        still_heading = None
+                    if still_heading is not None:
+                        self._update_heading(still_heading)
                     return self._make_pose(now_ms)
 
-                res = self._mini.track(
-                    minimap_bgr,
-                    self._x,
-                    self._y,
-                    scale=self._scale,
-                    mode=self._mode,
-                    prev_heading=self._heading,
-                )
+                res = self._call_track(minimap_bgr)
                 if res.valid:
                     jump = math.hypot(res.map_x - self._x, res.map_y - self._y)
                     if jump > self._cfg.max_jump_px:
@@ -385,6 +535,8 @@ class NavStateMachine:
                         self._miss_count += 1
                         if self._miss_count >= 5:
                             self._state = "lost"
+                            if not self._manual_bigmap_requested:
+                                self._try_global_minimap_lock(minimap_bgr, now_ms)
                         return self._make_pose(now_ms)
 
                     prev_x, prev_y = self._x, self._y
@@ -396,6 +548,34 @@ class NavStateMachine:
                     else:
                         self._x = (1.0 - alpha) * self._x + alpha * res.map_x
                         self._y = (1.0 - alpha) * self._y + alpha * res.map_y
+
+                    res_mode = getattr(res, "used_mode", self._mode)
+                    res_rot = float(getattr(res, "map_rot_deg", self._map_rot_deg) % 360.0)
+                    if self._configured_mode == "auto" and res_mode in ("north_up", "rotating"):
+                        if res_mode == "rotating":
+                            self._mode = "rotating"
+                            self._map_rot_deg = res_rot
+                            # auto 模式下若画面连续多帧稳定保持正北 0° 而角色箭头自由转动，则自动切回 north_up 省算力
+                            rot_off = min(res_rot, 360.0 - res_rot)
+                            hdg_off = (
+                                min(res.heading_deg % 360.0, 360.0 - res.heading_deg % 360.0)
+                                if res.heading_deg is not None
+                                else 0.0
+                            )
+                            if rot_off <= 4.0 and hdg_off >= 20.0:
+                                self._zero_rot_streak += 1
+                                if self._zero_rot_streak >= 15:
+                                    self._mode = "north_up"
+                                    self._map_rot_deg = 0.0
+                                    self._zero_rot_streak = 0
+                            else:
+                                self._zero_rot_streak = 0
+                        else:
+                            self._mode = "north_up"
+                            self._map_rot_deg = 0.0
+                            self._zero_rot_streak = 0
+                    elif self._mode == "rotating":
+                        self._map_rot_deg = res_rot
 
                     if res.heading_deg is not None:
                         self._update_heading(res.heading_deg)
@@ -413,6 +593,17 @@ class NavStateMachine:
                 self._miss_count += 1
                 if self._miss_count >= 5:
                     self._state = "lost"
+                # 丢锁状态下若局部追不上（如刚传送到其他区域），自动触发免 M 键全图找回
+                if self._state == "lost" and not self._manual_bigmap_requested:
+                    self._try_global_minimap_lock(minimap_bgr, now_ms)
                 return self._make_pose(now_ms)
+
+            # 4. 初始 idle 或缺少比例的 lost 状态：尝试免按 M 键直接用小地图全图锁点
+            if (
+                self._state in ("idle", "lost")
+                and minimap_bgr is not None
+                and not self._manual_bigmap_requested
+            ):
+                self._try_global_minimap_lock(minimap_bgr, now_ms)
 
             return self._make_pose(now_ms)

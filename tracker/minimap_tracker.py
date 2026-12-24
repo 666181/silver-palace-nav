@@ -19,6 +19,7 @@ class MinimapCalibration:
     map_x: float
     map_y: float
     heading_deg: float | None = None
+    map_rot_deg: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,21 @@ class MinimapTrackResult:
     heading_deg: float | None
     confidence: float
     used_scale: float
+    used_mode: str = "north_up"
+    map_rot_deg: float = 0.0
+
+
+@dataclass(frozen=True)
+class GlobalMinimapMatch:
+    matched: bool
+    map_x: float
+    map_y: float
+    scale: float
+    mode: str
+    confidence: float
+    margin: float
+    heading_deg: float | None = None
+    map_rot_deg: float = 0.0
 
 
 @lru_cache(maxsize=64)
@@ -513,16 +529,183 @@ def _match_masked_patch(
     return (float(max_val), rel_cx, rel_cy)
 
 
+def _fast_coarse_angle_sweep(
+    search_gray: np.ndarray,
+    mini_gray: np.ndarray,
+    scale: float,
+    angles_deg: tuple[float, ...] | list[float],
+    target_side: int = 56,
+) -> tuple[float, float, float, float]:
+    """在降采样灰度空间高速扫描 360° 旋转角，返回 (最高得分, 旋转角, 相对圆心x, 相对圆心y)。
+
+    供锁定玩家视角模式的初锁标定、大角度甩视角找回以及 auto 模式实时探测使用。
+    """
+    mh, mw = mini_gray.shape[:2]
+    full_side = max(24, int(round(min(mh, mw) * scale)))
+    sh, sw = search_gray.shape[:2]
+    if full_side >= sh or full_side >= sw:
+        return (-1.0, 0.0, 0.0, 0.0)
+
+    ds = min(1.0, float(target_side) / float(full_side))
+    side = max(24, int(round(full_side * ds)))
+    if ds < 1.0:
+        s_w = max(side + 2, int(round(sw * ds)))
+        s_h = max(side + 2, int(round(sh * ds)))
+        sg = cv2.resize(search_gray, (s_w, s_h), interpolation=cv2.INTER_AREA)
+    else:
+        sg = search_gray
+    if side >= sg.shape[0] or side >= sg.shape[1]:
+        return (-1.0, 0.0, 0.0, 0.0)
+
+    interp = cv2.INTER_AREA if side < min(mh, mw) else cv2.INTER_LINEAR
+    base_tpl = cv2.resize(mini_gray, (side, side), interpolation=interp)
+    mask = build_annular_mask(side)
+    ring_vals = base_tpl[mask > 0]
+    if ring_vals.size < 32 or float(np.std(ring_vals)) < 6.0:
+        return (0.0, 0.0, 0.0, 0.0)
+
+    best_score = -1.0
+    best_ang = 0.0
+    best_loc = (0, 0)
+    for ang in angles_deg:
+        derot = -float(ang)
+        tpl = _rotate_image(base_tpl, derot) if abs(derot) > 0.5 else base_tpl
+        res = cv2.matchTemplate(sg, tpl, cv2.TM_CCOEFF_NORMED, mask=mask)
+        res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if math.isfinite(max_val) and max_val > best_score:
+            best_score = float(max_val)
+            best_ang = float(ang) % 360.0
+            best_loc = max_loc
+
+    inv_ds = 1.0 / ds
+    rel_cx = (float(best_loc[0]) + side * 0.5) * inv_ds
+    rel_cy = (float(best_loc[1]) + side * 0.5) * inv_ds
+    return (best_score, best_ang, rel_cx, rel_cy)
+
+
+def _refine_angle_and_pos(
+    search_g: np.ndarray,
+    search_e: np.ndarray,
+    mini_g: np.ndarray,
+    mini_e: np.ndarray,
+    scale: float,
+    center_angle_deg: float,
+    coarse_rcx: float | None = None,
+    coarse_rcy: float | None = None,
+) -> tuple[float, float, float, float]:
+    """两级角度与位置精修：先用 44px 宽峰粗扫锁定到 ±1.5°，再在紧裁剪子窗做 ±2.5° 全分辨率亚度精修。
+
+    实测高细节城市场景小地图的全分辨率旋转峰半高宽仅约 ±4.5°（±6° 即跌破 0.36），
+    而 44px 降采样灰度图的峰宽可达 ±9°。先在 44px 空间以 3° 步长逼近峰值与粗位置，
+    再仅对粗位置 ±28px 子窗执行全分辨率灰度+边缘精修，兼顾 0 失锁与 ~18ms/帧高帧率。
+    """
+    # 第一级：44px 降采样空间 ±6°（步长 3°）收敛到真峰 ±1.5° 以内
+    c_angles = [(center_angle_deg + da) % 360.0 for da in (-6.0, -3.0, 0.0, 3.0, 6.0)]
+    _, best_c, c_rcx, c_rcy = _fast_coarse_angle_sweep(search_g, mini_g, scale, c_angles, target_side=44)
+    if (c_rcx <= 0.0 and c_rcy <= 0.0) and coarse_rcx is not None and coarse_rcy is not None:
+        c_rcx, c_rcy = coarse_rcx, coarse_rcy
+
+    # 在粗定位中心周围裁出紧凑子窗（半宽 = 模板半宽 + 28px），将全分辨率匹配计算量压低 4~5 倍
+    mh, mw = mini_g.shape[:2]
+    full_side = max(24, int(round(min(mh, mw) * scale)))
+    sh, sw = search_g.shape[:2]
+    if c_rcx > 0.0 or c_rcy > 0.0:
+        sub_half = int(math.ceil(full_side * 0.5)) + 28
+        sx0 = max(0, int(round(c_rcx)) - sub_half)
+        sy0 = max(0, int(round(c_rcy)) - sub_half)
+        sx1 = min(sw, int(round(c_rcx)) + sub_half)
+        sy1 = min(sh, int(round(c_rcy)) + sub_half)
+        if (sx1 - sx0) > full_side + 4 and (sy1 - sy0) > full_side + 4:
+            sub_g = search_g[sy0:sy1, sx0:sx1]
+            sub_e = search_e[sy0:sy1, sx0:sx1]
+        else:
+            sx0, sy0 = 0, 0
+            sub_g, sub_e = search_g, search_e
+    else:
+        sx0, sy0 = 0, 0
+        sub_g, sub_e = search_g, search_e
+
+    # 第二级：紧子窗全分辨率 ±2.5° 三点精修，若峰值落在边界则自动外扩一步（±5°）
+    vals: list[tuple[float, float, float, float]] = []
+    best_i = 0
+    best_sc = -1e9
+    for idx, da in enumerate((-2.5, 0.0, 2.5)):
+        cand = (best_c + da) % 360.0
+        sc, rcx, rcy = _match_masked_patch(sub_g, sub_e, mini_g, mini_e, scale, -cand, include_edges=True)
+        vals.append((sc, cand, sx0 + rcx, sy0 + rcy))
+        if sc > best_sc:
+            best_sc = sc
+            best_i = idx
+
+    if best_i == 0:
+        cand = (best_c - 5.0) % 360.0
+        sc, rcx, rcy = _match_masked_patch(sub_g, sub_e, mini_g, mini_e, scale, -cand, include_edges=True)
+        vals.insert(0, (sc, cand, sx0 + rcx, sy0 + rcy))
+        if sc > best_sc:
+            best_sc = sc
+            best_i = 0
+        else:
+            best_i = 1
+    elif best_i == len(vals) - 1:
+        cand = (best_c + 5.0) % 360.0
+        sc, rcx, rcy = _match_masked_patch(sub_g, sub_e, mini_g, mini_e, scale, -cand, include_edges=True)
+        vals.append((sc, cand, sx0 + rcx, sy0 + rcy))
+        if sc > best_sc:
+            best_sc = sc
+            best_i = len(vals) - 1
+
+    best_ang = vals[best_i][1]
+    best_rcx = vals[best_i][2]
+    best_rcy = vals[best_i][3]
+    if 0 < best_i < len(vals) - 1:
+        l_sc, c_sc, r_sc = vals[best_i - 1][0], vals[best_i][0], vals[best_i + 1][0]
+        denom = l_sc - 2.0 * c_sc + r_sc
+        if abs(denom) > 1e-6:
+            sub_da = float(np.clip(0.5 * (l_sc - r_sc) / denom, -0.5, 0.5)) * 2.5
+            best_ang = (best_ang + sub_da) % 360.0
+    return (best_sc, best_ang % 360.0, best_rcx, best_rcy)
+
+
+# 10° 步长（36 个角度）配合 44px 降采样宽峰，任意真实角度距最近网格点不超过 5°，彻底杜绝落入窄峰波谷
+_FULL_360_COARSE_ANGLES: tuple[float, ...] = tuple(float(a) for a in range(0, 360, 10))
+_LOCAL_ROT_COARSE_OFFSETS: tuple[float, ...] = tuple(float(a) for a in range(-36, 37, 6))
+_CALIBRATE_COARSE_SCALES: tuple[float, ...] = (0.55, 0.66, 0.79, 0.95, 1.14, 1.37, 1.64, 1.97, 2.36, 2.80)
+_CALIBRATE_ANCHOR_MARGIN_PX = 140
+
+
+def _min_angle_from_north(angle_deg: float) -> float:
+    """计算旋转角偏离正北 0° 的最小绝对夹角（0..180°）。"""
+    a = angle_deg % 360.0
+    return min(a, 360.0 - a)
+
+
 class MinimapTracker:
-    """Auto-calibrating local minimap tracker operating on map.webp grayscale + edge patches."""
+    """自动标定与局部追踪器：同时兼容固定朝北（north_up）与锁定玩家视角旋转（rotating）小地图。"""
 
     def __init__(self, assets: MapAssets, confidence_threshold: float = 0.42) -> None:
         self._assets = assets
         self._conf_thresh = confidence_threshold
+        # 按 (id(gray), ds) 惰性缓存低倍率全图灰度图，供免按 M 键的全局直接锁点复用
+        self._global_gray_cache: dict[tuple[int, float], np.ndarray] = {}
 
     def update_assets(self, assets: MapAssets) -> None:
-        """Atomically swap MapAssets reference for hot-reloaded map.webp."""
+        """热更新 map.webp 时原子替换 MapAssets 引用并清空低倍率全图缓存。"""
         self._assets = assets
+        self._global_gray_cache.clear()
+
+    def _get_global_gray(self, ds: float) -> np.ndarray:
+        """获取指定降采样倍率的全局灰度底图（内存 < 2MB，仅首次构建）。"""
+        gray = self._assets.gray
+        key = (id(gray), ds)
+        cached = self._global_gray_cache.get(key)
+        if cached is not None:
+            return cached
+        sw = max(64, int(round(gray.shape[1] * ds)))
+        sh = max(64, int(round(gray.shape[0] * ds)))
+        resized = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+        self._global_gray_cache[key] = resized
+        return resized
 
     def _crop_search(self, cx: float, cy: float, half_size: int) -> tuple[np.ndarray, np.ndarray, int, int]:
         assets = self._assets
@@ -537,42 +720,38 @@ class MinimapTracker:
             y0,
         )
 
-    def calibrate(
+    def _crop_for_scale(
         self,
-        minimap_bgr: np.ndarray,
         anchor_x: float,
         anchor_y: float,
-        mode: str = "north_up",
-        hint_heading: float = 0.0,
-    ) -> MinimapCalibration:
-        fail = MinimapCalibration(False, 1.0, mode, 0.0, anchor_x, anchor_y, None)
-        if minimap_bgr is None or minimap_bgr.size == 0:
-            return fail
+        mini_side: int,
+        scale: float,
+        margin_px: int = _CALIBRATE_ANCHOR_MARGIN_PX,
+    ) -> tuple[np.ndarray, np.ndarray, int, int]:
+        """按当前尺度动态裁剪搜索窗，保证匹配中心严格约束在锚点 ±margin_px 内，杜绝远距离假街角误锁。"""
+        half = min(450, max(100, int(math.ceil(mini_side * scale * 0.5)) + margin_px))
+        return self._crop_search(anchor_x, anchor_y, half_size=half)
 
-        mini_gray = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2GRAY)
-        mini_edges = compute_edge_map(mini_gray)
-        # Avoid an expensive scale sweep for a transition/occluded frame.  A
-        # usable minimap always has either grayscale contrast or a small amount
-        # of structure in its annular play area.
-        if float(np.std(mini_gray)) < 3.0 and int(cv2.countNonZero(mini_edges)) < 16:
-            return fail
-        search_g, search_e, ox, oy = self._crop_search(anchor_x, anchor_y, half_size=450)
-        if search_g.shape[0] < 100 or search_g.shape[1] < 100:
-            return fail
-
-        # De-rotation angle: facing East (90 deg) puts North left (+90 CCW), so rotate -90 CW to restore North-up.
-        derot_angle = -float(hint_heading) if mode == "rotating" else 0.0
-
+    def _calibrate_fixed_angle(
+        self,
+        anchor_x: float,
+        anchor_y: float,
+        mini_gray: np.ndarray,
+        mini_edges: np.ndarray,
+        derot_angle: float,
+    ) -> tuple[float, float, float, float]:
+        """在固定去旋转角下执行粗到精尺度扫描，返回 (score, scale, map_x, map_y)。"""
+        mini_side = min(mini_gray.shape[:2])
         best_score = -1.0
         best_scale = 1.0
         best_xy = (anchor_x, anchor_y)
-        # Keep a 0.10 coarse step because small minimaps can have a narrow score
-        # peak.  The refinement pass is intentionally sparse, reducing the old
-        # 36 template matches to about 30 without sacrificing that peak.
         for s in np.arange(0.55, 2.86, 0.10):
+            sg, se, ox, oy = self._crop_for_scale(anchor_x, anchor_y, mini_side, float(s))
+            if sg.shape[0] < 60 or sg.shape[1] < 60:
+                continue
             score, rcx, rcy = _match_masked_patch(
-                search_g,
-                search_e,
+                sg,
+                se,
                 mini_gray,
                 mini_edges,
                 float(s),
@@ -587,31 +766,170 @@ class MinimapTracker:
         lo = max(0.45, best_scale - 0.12)
         hi = min(3.20, best_scale + 0.12)
         for s in np.arange(lo, hi + 1e-6, 0.03):
+            sg, se, ox, oy = self._crop_for_scale(anchor_x, anchor_y, mini_side, float(s))
+            if sg.shape[0] < 60 or sg.shape[1] < 60:
+                continue
             score, rcx, rcy = _match_masked_patch(
-                search_g, search_e, mini_gray, mini_edges, float(s), derot_angle
+                sg, se, mini_gray, mini_edges, float(s), derot_angle
             )
             if score > best_score:
                 best_score = score
                 best_scale = float(s)
                 best_xy = (ox + rcx, oy + rcy)
+        return (best_score, best_scale, best_xy[0], best_xy[1])
+
+    def _calibrate_rotating_360(
+        self,
+        anchor_x: float,
+        anchor_y: float,
+        mini_gray: np.ndarray,
+        mini_edges: np.ndarray,
+        hint_heading: float = 0.0,
+    ) -> tuple[float, float, float, float, float]:
+        """在未知缩放与 0~360° 旋转角下完成锁定视角小地图标定，返回 (score, scale, map_x, map_y, map_rot_deg)。"""
+        mini_side = min(mini_gray.shape[:2])
+
+        # 若调用方提供有效先验朝向，先尝试一次固定角快速标定；命中高分则省去全 360° 粗扫
+        best_c_sc = -1.0
+        best_c_scale = 1.0
+        best_c_ang = float(hint_heading) % 360.0
+        if abs(hint_heading) > 0.5:
+            h_sc, h_scale, h_x, h_y = self._calibrate_fixed_angle(
+                anchor_x, anchor_y, mini_gray, mini_edges, -best_c_ang
+            )
+            if h_sc >= 0.72:
+                sg, se, ox, oy = self._crop_for_scale(anchor_x, anchor_y, mini_side, h_scale)
+                f_sc, f_ang, f_rcx, f_rcy = _refine_angle_and_pos(
+                    sg, se, mini_gray, mini_edges, h_scale, best_c_ang, h_x - ox, h_y - oy
+                )
+                if f_sc >= h_sc:
+                    return (f_sc, h_scale, ox + f_rcx, oy + f_rcy, f_ang)
+                return (h_sc, h_scale, h_x, h_y, best_c_ang)
+
+        for s in _CALIBRATE_COARSE_SCALES:
+            sg, _se, _ox, _oy = self._crop_for_scale(anchor_x, anchor_y, mini_side, float(s))
+            if sg.shape[0] < 60 or sg.shape[1] < 60:
+                continue
+            sc, ang, _rcx, _rcy = _fast_coarse_angle_sweep(
+                sg, mini_gray, float(s), _FULL_360_COARSE_ANGLES, target_side=44
+            )
+            if sc > best_c_sc:
+                best_c_sc = sc
+                best_c_scale = float(s)
+                best_c_ang = ang
+
+        # 在粗选尺度下先做 44px 空间 ±6°（步长 3°）微调，确保角度误差 < 1.5° 后再扫精细缩放
+        sg_c, _se_c, _ox_c, _oy_c = self._crop_for_scale(anchor_x, anchor_y, mini_side, best_c_scale)
+        if sg_c.shape[0] < 60 or sg_c.shape[1] < 60:
+            return (-1.0, 1.0, anchor_x, anchor_y, 0.0)
+        pre_angles = [(best_c_ang + da) % 360.0 for da in (-6.0, -3.0, 0.0, 3.0, 6.0)]
+        _, best_c_ang, _, _ = _fast_coarse_angle_sweep(
+            sg_c, mini_gray, best_c_scale, pre_angles, target_side=44
+        )
+
+        # 在粗选角度下精细扫描缩放比例
+        lo = max(0.45, best_c_scale * 0.84)
+        hi = min(3.20, best_c_scale * 1.16)
+        fine_scale = best_c_scale
+        fine_sc = -1.0
+        fine_xy = (anchor_x, anchor_y)
+        for s in np.arange(lo, hi + 1e-6, 0.04):
+            sg, se, ox, oy = self._crop_for_scale(anchor_x, anchor_y, mini_side, float(s))
+            if sg.shape[0] < 60 or sg.shape[1] < 60:
+                continue
+            sc, rcx, rcy = _match_masked_patch(
+                sg, se, mini_gray, mini_edges, float(s), -best_c_ang, include_edges=False
+            )
+            if sc > fine_sc:
+                fine_sc = sc
+                fine_scale = float(s)
+                fine_xy = (ox + rcx, oy + rcy)
+
+        sg_f, se_f, ox_f, oy_f = self._crop_for_scale(anchor_x, anchor_y, mini_side, fine_scale)
+        final_sc, final_ang, rcx, rcy = _refine_angle_and_pos(
+            sg_f, se_f, mini_gray, mini_edges, fine_scale, best_c_ang, fine_xy[0] - ox_f, fine_xy[1] - oy_f
+        )
+        return (final_sc, fine_scale, ox_f + rcx, oy_f + rcy, final_ang)
+
+    def calibrate(
+        self,
+        minimap_bgr: np.ndarray,
+        anchor_x: float,
+        anchor_y: float,
+        mode: str = "north_up",
+        hint_heading: float = 0.0,
+    ) -> MinimapCalibration:
+        req_mode = str(mode or "north_up").strip().lower()
+        if req_mode not in ("auto", "north_up", "rotating"):
+            req_mode = "auto"
+        fallback_mode = "rotating" if req_mode == "rotating" else "north_up"
+        fail = MinimapCalibration(False, 1.0, fallback_mode, 0.0, anchor_x, anchor_y, None, 0.0)
+        if minimap_bgr is None or minimap_bgr.size == 0:
+            return fail
+
+        mini_gray = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2GRAY)
+        mini_edges = compute_edge_map(mini_gray)
+        # 跳过纯黑/过场/全遮挡帧，避免无意义的尺度扫描
+        if float(np.std(mini_gray)) < 3.0 and int(cv2.countNonZero(mini_edges)) < 16:
+            return fail
+
+        if req_mode == "rotating":
+            best_score, best_scale, map_x, map_y, map_rot = self._calibrate_rotating_360(
+                anchor_x, anchor_y, mini_gray, mini_edges, hint_heading=hint_heading
+            )
+            success = best_score >= self._conf_thresh
+            heading = (
+                self._extract_world_heading(minimap_bgr, map_x, map_y, best_scale, "rotating", map_rot)
+                if success
+                else None
+            )
+            return MinimapCalibration(
+                success=success,
+                scale=best_scale,
+                mode="rotating",
+                confidence=max(0.0, best_score),
+                map_x=map_x,
+                map_y=map_y,
+                heading_deg=heading,
+                map_rot_deg=map_rot if success else 0.0,
+            )
+
+        # north_up 与 auto 优先尝试 0°（正北朝上）快速标定
+        best_score, best_scale, map_x, map_y = self._calibrate_fixed_angle(
+            anchor_x, anchor_y, mini_gray, mini_edges, derot_angle=0.0
+        )
+        detected_mode = "north_up"
+        map_rot = 0.0
+
+        # auto 模式下若 0° 未达到高置信度，则执行 360° 旋转探测以自动兼容锁定玩家视角小地图
+        if req_mode == "auto" and best_score < 0.58:
+            r_score, r_scale, r_x, r_y, r_rot = self._calibrate_rotating_360(
+                anchor_x, anchor_y, mini_gray, mini_edges, hint_heading=hint_heading
+            )
+            if (
+                r_score >= self._conf_thresh
+                and r_score > best_score + 0.08
+                and _min_angle_from_north(r_rot) > 10.0
+            ):
+                best_score, best_scale, map_x, map_y, map_rot = r_score, r_scale, r_x, r_y, r_rot
+                detected_mode = "rotating"
 
         success = best_score >= self._conf_thresh
         heading: float | None = None
         if success:
-            if mode == "north_up":
-                ref_patch = self._extract_aligned_ref(best_xy[0], best_xy[1], best_scale, minimap_bgr.shape[:2])
-                heading = extract_center_heading(minimap_bgr, map_ref_bgr=ref_patch)
-            else:
-                heading = float(hint_heading % 360.0)
+            heading = self._extract_world_heading(
+                minimap_bgr, map_x, map_y, best_scale, detected_mode, map_rot
+            )
 
         return MinimapCalibration(
             success=success,
             scale=best_scale,
-            mode=mode,
+            mode=detected_mode,
             confidence=max(0.0, best_score),
-            map_x=best_xy[0],
-            map_y=best_xy[1],
+            map_x=map_x,
+            map_y=map_y,
             heading_deg=heading,
+            map_rot_deg=map_rot,
         )
 
     def track(
@@ -623,40 +941,67 @@ class MinimapTracker:
         mode: str = "north_up",
         prev_heading: float | None = None,
         search_radius: int = 160,
+        prev_map_rot: float | None = None,
+        allow_auto_rotate: bool = False,
     ) -> MinimapTrackResult:
+        active_mode = "rotating" if mode == "rotating" else "north_up"
+        base_rot = (
+            float(prev_map_rot) % 360.0
+            if prev_map_rot is not None
+            else (float(prev_heading) % 360.0 if (active_mode == "rotating" and prev_heading is not None) else 0.0)
+        )
         if minimap_bgr is None or minimap_bgr.size == 0:
-            return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale)
+            return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale, active_mode, base_rot)
 
         mini_gray = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2GRAY)
         mini_edges = compute_edge_map(mini_gray)
         if float(np.std(mini_gray)) < 3.0 and int(cv2.countNonZero(mini_edges)) < 16:
-            return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale)
-        search_g, search_e, ox, oy = self._crop_search(prev_x, prev_y, half_size=search_radius)
-        if search_g.shape[0] < 60 or search_g.shape[1] < 60:
-            return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale)
+            return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale, active_mode, base_rot)
 
-        angles = [0.0]
-        if mode == "rotating":
-            base_a = prev_heading or 0.0
-            angles = [base_a + da for da in (-24.0, -12.0, 0.0, 12.0, 24.0)]
+        mh, mw = mini_gray.shape[:2]
+        # 确保局部搜索窗始终大于模板尺寸并留足位移余量，避免大缩放比下被窗口截断
+        effective_half = max(search_radius, int(round(min(mh, mw) * scale * 0.5)) + 64)
+        search_g, search_e, ox, oy = self._crop_search(prev_x, prev_y, half_size=effective_half)
+        if search_g.shape[0] < 60 or search_g.shape[1] < 60:
+            return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale, active_mode, base_rot)
 
         best_score = -1.0
         best_xy = (prev_x, prev_y)
         best_scale = scale
-        best_angle = angles[0]
+        best_rot = base_rot if active_mode == "rotating" else 0.0
+        used_mode = active_mode
 
-        for ang in angles:
-            derot = -ang if mode == "rotating" else 0.0
-            score, rcx, rcy = _match_masked_patch(search_g, search_e, mini_gray, mini_edges, scale, derot)
-            if score > best_score:
-                best_score = score
-                best_xy = (ox + rcx, oy + rcy)
-                best_scale = scale
-                best_angle = ang
+        if active_mode == "rotating":
+            # 1. 常规帧在 44px 宽峰空间内搜索 ±36°（步长 6°，约 2ms），确保绝不掉入窄峰波谷
+            local_angles = [(base_rot + da) % 360.0 for da in _LOCAL_ROT_COARSE_OFFSETS]
+            c_sc, c_ang, c_rcx, c_rcy = _fast_coarse_angle_sweep(
+                search_g, mini_gray, scale, local_angles, target_side=44
+            )
 
-        # Multi-scale fallback for subtle mount/sprint zoom drift.
+            # 2. 快速甩视角兜底：若局部粗扫得分 < 0.58，执行 360°（步长 10°，约 5ms）全周找回任意角度突变
+            if c_sc < 0.58:
+                f_sc, f_ang, f_rcx, f_rcy = _fast_coarse_angle_sweep(
+                    search_g, mini_gray, scale, _FULL_360_COARSE_ANGLES, target_side=44
+                )
+                if f_sc > c_sc:
+                    c_sc, c_ang, c_rcx, c_rcy = f_sc, f_ang, f_rcx, f_rcy
+
+            # 3. 紧窗全分辨率亚度精修（±2.5° + 抛物线插值，约 15ms），总耗时 ~18-20ms/帧
+            if c_sc >= 0.30:
+                r_sc, r_ang, r_rcx, r_rcy = _refine_angle_and_pos(
+                    search_g, search_e, mini_gray, mini_edges, scale, c_ang, c_rcx, c_rcy
+                )
+                best_score = r_sc
+                best_xy = (ox + r_rcx, oy + r_rcy)
+                best_rot = r_ang
+        else:
+            score, rcx, rcy = _match_masked_patch(search_g, search_e, mini_gray, mini_edges, scale, 0.0)
+            best_score = score
+            best_xy = (ox + rcx, oy + rcy)
+
+        # 微缩放兜底（应对骑乘/疾跑时的轻微视野缩放）
         if best_score < 0.62:
-            derot = -best_angle if mode == "rotating" else 0.0
+            derot = -best_rot if used_mode == "rotating" else 0.0
             for mult in (0.92, 1.08):
                 cand_scale = scale * mult
                 score, rcx, rcy = _match_masked_patch(
@@ -667,14 +1012,33 @@ class MinimapTracker:
                     best_xy = (ox + rcx, oy + rcy)
                     best_scale = cand_scale
 
+        # auto 模式无缝切换：当前按 north_up 失配时，做一次 5ms 的 44px 360° 探测，
+        # 若玩家在游戏内开启了“锁定玩家视角”且旋转匹配显著胜出，则当帧自动切入 rotating 模式
+        if active_mode == "north_up" and allow_auto_rotate and best_score < self._conf_thresh:
+            c_sc, c_ang, c_rcx, c_rcy = _fast_coarse_angle_sweep(
+                search_g, mini_gray, scale, _FULL_360_COARSE_ANGLES, target_side=44
+            )
+            if c_sc >= 0.38 and _min_angle_from_north(c_ang) > 12.0:
+                r_sc, r_ang, r_rcx, r_rcy = _refine_angle_and_pos(
+                    search_g, search_e, mini_gray, mini_edges, scale, c_ang, c_rcx, c_rcy
+                )
+                if (
+                    r_sc >= max(self._conf_thresh + 0.06, 0.48)
+                    and r_sc > best_score + 0.10
+                    and _min_angle_from_north(r_ang) > 12.0
+                ):
+                    best_score = r_sc
+                    best_xy = (ox + r_rcx, oy + r_rcy)
+                    best_scale = scale
+                    best_rot = r_ang
+                    used_mode = "rotating"
+
         valid = best_score >= self._conf_thresh
         heading: float | None = prev_heading
         if valid:
-            if mode == "north_up":
-                ref_patch = self._extract_aligned_ref(best_xy[0], best_xy[1], best_scale, minimap_bgr.shape[:2])
-                heading = extract_center_heading(minimap_bgr, map_ref_bgr=ref_patch)
-            else:
-                heading = best_angle % 360.0
+            heading = self._extract_world_heading(
+                minimap_bgr, best_xy[0], best_xy[1], best_scale, used_mode, best_rot
+            )
         return MinimapTrackResult(
             valid=valid,
             map_x=best_xy[0] if valid else prev_x,
@@ -682,6 +1046,278 @@ class MinimapTracker:
             heading_deg=heading,
             confidence=max(0.0, best_score),
             used_scale=best_scale,
+            used_mode=used_mode,
+            map_rot_deg=best_rot if (valid and used_mode == "rotating") else 0.0,
+        )
+
+    def _extract_world_heading(
+        self,
+        minimap_bgr: np.ndarray,
+        map_x: float,
+        map_y: float,
+        scale: float,
+        mode: str,
+        map_rot_deg: float,
+    ) -> float | None:
+        """统一计算世界罗盘朝向角。
+
+        - north_up：直接从小地图中心箭头（主）与视野锥（兜底）提取世界朝向。
+        - rotating：先将参考底图按 +map_rot_deg 对齐到当前旋转小地图，再提取中心箭头相对角：
+          * 镜头锁定旋转小地图（角色可相对镜头独立转向）：world = (map_rot_deg + chevron_local) % 360
+          * 角色锁定旋转小地图（中心箭头恒指 0° 正上）：world = (map_rot_deg + 0°) % 360 = map_rot_deg
+          * 中心箭头被遮挡时自动回退到 map_rot_deg。
+        """
+        if mode == "rotating":
+            ref_patch = self._extract_aligned_ref(
+                map_x, map_y, scale, minimap_bgr.shape[:2], map_rot_deg=map_rot_deg
+            )
+            local_chevron = _estimate_center_chevron_heading(minimap_bgr, map_ref_bgr=ref_patch)
+            if local_chevron is not None:
+                return float((map_rot_deg + local_chevron) % 360.0)
+            return float(map_rot_deg % 360.0)
+
+        ref_patch = self._extract_aligned_ref(map_x, map_y, scale, minimap_bgr.shape[:2])
+        return extract_center_heading(minimap_bgr, map_ref_bgr=ref_patch)
+
+    def locate_global(
+        self,
+        minimap_bgr: np.ndarray,
+        scale: float | None = None,
+        mode: str = "auto",
+    ) -> GlobalMinimapMatch:
+        """免按 M 键在 6144×4096 全图上直接通过小地图定位玩家坐标、比例与旋转角。
+
+        - 先执行 0°（固定朝北）快速全局搜索（已知比例约 45ms）；若已达到高置信度唯一峰直接返回。
+        - 若模式为 rotating，或 auto 模式下 0° 未达高置信度，再执行 360°（步长 10°）全图旋转搜索。
+        - 采用全分辨率灰度+边缘复核与全图次优峰唯一性间隔双重门控，杜绝室内/菜单/纯色画面误锁。
+        """
+        req_mode = str(mode or "auto").strip().lower()
+        if req_mode not in ("auto", "north_up", "rotating"):
+            req_mode = "auto"
+        fail_mode = "rotating" if req_mode == "rotating" else "north_up"
+        fail = GlobalMinimapMatch(False, 0.0, 0.0, float(scale or 1.0), fail_mode, 0.0, 0.0, None, 0.0)
+        if minimap_bgr is None or minimap_bgr.size == 0:
+            return fail
+        mh, mw = minimap_bgr.shape[:2]
+        if mh < 40 or mw < 40:
+            return fail
+
+        mini_gray = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2GRAY)
+        mini_edges = compute_edge_map(mini_gray)
+        # 跳过纯黑、过场、单调 UI 界面等低纹理帧，避免无意义的全局搜索
+        if float(np.std(mini_gray)) < 8.0 or int(cv2.countNonZero(mini_edges)) < 24:
+            return fail
+
+        mini_side = min(mh, mw)
+        has_known_scale = scale is not None and 0.35 <= float(scale) <= 3.50
+        if has_known_scale:
+            candidate_scales: tuple[float, ...] = (float(scale),)
+        else:
+            # 白银之城小地图在不同分辨率下世界视野跨度近似恒定（~255 底图像素），取 3 个先验比例覆盖
+            est = float(np.clip(255.0 / max(1.0, float(mini_side)), 0.45, 2.80))
+            candidate_scales = tuple(
+                sorted({round(float(np.clip(est * m, 0.45, 2.85)), 3) for m in (0.86, 1.00, 1.15)})
+            )
+
+        def _second_peak_in_map(res: np.ndarray, loc1: tuple[int, int], suppress_r: int) -> float:
+            rh, rw = res.shape[:2]
+            x0 = max(0, loc1[0] - suppress_r)
+            y0 = max(0, loc1[1] - suppress_r)
+            x1 = min(rw, loc1[0] + suppress_r + 1)
+            y1 = min(rh, loc1[1] + suppress_r + 1)
+            work = res.copy()
+            work[y0:y1, x0:x1] = -1.0
+            _, v2, _, _ = cv2.minMaxLoc(work)
+            return float(v2) if math.isfinite(v2) and v2 > 0.0 else 0.0
+
+        def _refine_scale_near(
+            gx: float, gy: float, init_scale: float, ang_deg: float, is_rotating: bool
+        ) -> tuple[float, float, float, float, float]:
+            """在粗命中位置做全分辨率复核；若初始未知比例，则顺带微调精细比例。"""
+            scales_to_check = (
+                (init_scale,)
+                if has_known_scale
+                else tuple(
+                    float(np.clip(init_scale * m, 0.45, 3.20)) for m in (0.92, 0.96, 1.00, 1.04, 1.08)
+                )
+            )
+            best_f_sc = -1.0
+            best_f_scale = init_scale
+            best_f_x = gx
+            best_f_y = gy
+            best_f_ang = ang_deg
+            for s_try in scales_to_check:
+                sg, se, ox, oy = self._crop_for_scale(gx, gy, mini_side, s_try, margin_px=100)
+                if sg.shape[0] < 60 or sg.shape[1] < 60:
+                    continue
+                if is_rotating:
+                    sc, f_ang, rcx, rcy = _refine_angle_and_pos(
+                        sg, se, mini_gray, mini_edges, s_try, ang_deg, gx - ox, gy - oy
+                    )
+                else:
+                    sc, rcx, rcy = _match_masked_patch(
+                        sg, se, mini_gray, mini_edges, s_try, 0.0, include_edges=True
+                    )
+                    f_ang = 0.0
+                if sc > best_f_sc:
+                    best_f_sc = sc
+                    best_f_scale = s_try
+                    best_f_x = ox + rcx
+                    best_f_y = oy + rcy
+                    best_f_ang = f_ang
+            return (best_f_sc, best_f_scale, best_f_x, best_f_y, best_f_ang)
+
+        # 阶段 A：0° 固定朝北全图快速搜索（约 45ms/比例）
+        north_best: tuple[float, float, float, float, float] | None = None  # (full_sc, margin, scale, x, y)
+        if req_mode in ("auto", "north_up"):
+            ds_n = 0.20
+            map_n = self._get_global_gray(ds_n)
+            c_best = (-1.0, 0.0, 1.0, 0.0, 0.0)  # (c_sc, margin, scale, gx, gy)
+            for s_cand in candidate_scales:
+                side = max(24, int(round(mini_side * s_cand * ds_n)))
+                if side >= map_n.shape[0] or side >= map_n.shape[1]:
+                    continue
+                tpl = cv2.resize(mini_gray, (side, side), interpolation=cv2.INTER_AREA)
+                mask = build_annular_mask(side)
+                ring_vals = tpl[mask > 0]
+                if ring_vals.size < 32 or float(np.std(ring_vals)) < 10.0:
+                    continue
+                res = cv2.matchTemplate(map_n, tpl, cv2.TM_CCOEFF_NORMED, mask=mask)
+                res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                _, v1, _, loc1 = cv2.minMaxLoc(res)
+                if not math.isfinite(v1) or v1 <= c_best[0]:
+                    continue
+                v2 = _second_peak_in_map(res, loc1, suppress_r=max(12, int(round(side * 0.8))))
+                gx = (float(loc1[0]) + side * 0.5) / ds_n
+                gy = (float(loc1[1]) + side * 0.5) / ds_n
+                c_best = (float(v1), max(0.0, float(v1) - v2), s_cand, gx, gy)
+
+            if c_best[0] >= 0.45:
+                f_sc, f_scale, f_x, f_y, _ = _refine_scale_near(
+                    c_best[3], c_best[4], c_best[2], 0.0, is_rotating=False
+                )
+                north_best = (f_sc, c_best[1], f_scale, f_x, f_y)
+                # auto 模式下若 0° 已拿到高置信唯一峰，立即返回，免去 360° 扫描开销
+                if req_mode == "auto" and f_sc >= 0.62 and c_best[1] >= 0.12:
+                    heading = self._extract_world_heading(minimap_bgr, f_x, f_y, f_scale, "north_up", 0.0)
+                    return GlobalMinimapMatch(
+                        matched=True,
+                        map_x=f_x,
+                        map_y=f_y,
+                        scale=f_scale,
+                        mode="north_up",
+                        confidence=f_sc,
+                        margin=c_best[1],
+                        heading_deg=heading,
+                        map_rot_deg=0.0,
+                    )
+
+        # 阶段 B：360° 旋转视角全图搜索（仅 rotating 模式，或 auto 模式下 0° 未达高置信时触发）
+        rot_best: tuple[float, float, float, float, float, float] | None = None  # (full_sc, margin, scale, x, y, rot)
+        if req_mode == "rotating" or (req_mode == "auto" and (north_best is None or north_best[0] < 0.62)):
+            ds_r = 0.16
+            map_r = self._get_global_gray(ds_r)
+            peaks: list[tuple[float, float, float, float, float, float]] = []  # (v1, v2_same_ang, s, ang, gx, gy)
+            for s_cand in candidate_scales:
+                side = max(24, int(round(mini_side * s_cand * ds_r)))
+                if side >= map_r.shape[0] or side >= map_r.shape[1]:
+                    continue
+                base_tpl = cv2.resize(mini_gray, (side, side), interpolation=cv2.INTER_AREA)
+                mask = build_annular_mask(side)
+                ring_vals = base_tpl[mask > 0]
+                if ring_vals.size < 32 or float(np.std(ring_vals)) < 10.0:
+                    continue
+                suppress_r = max(10, int(round(side * 0.8)))
+                for ang in _FULL_360_COARSE_ANGLES:
+                    tpl = _rotate_image(base_tpl, -ang) if abs(ang) > 0.5 else base_tpl
+                    res = cv2.matchTemplate(map_r, tpl, cv2.TM_CCOEFF_NORMED, mask=mask)
+                    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                    _, v1, _, loc1 = cv2.minMaxLoc(res)
+                    if not math.isfinite(v1):
+                        continue
+                    gx = (float(loc1[0]) + side * 0.5) / ds_r
+                    gy = (float(loc1[1]) + side * 0.5) / ds_r
+                    v2_local = _second_peak_in_map(res, loc1, suppress_r=suppress_r)
+                    peaks.append((float(v1), v2_local, s_cand, float(ang), gx, gy))
+
+            if peaks:
+                peaks.sort(reverse=True)
+                best_v1, best_v2_same, best_s, best_ang, best_gx, best_gy = peaks[0]
+                second_v = best_v2_same
+                for v1, _v2s, _s, _a, gx, gy in peaks[1:]:
+                    if math.hypot(gx - best_gx, gy - best_gy) > 180.0:
+                        second_v = max(second_v, v1)
+                        break
+                margin_r = max(0.0, best_v1 - second_v)
+                if best_v1 >= 0.45:
+                    f_sc, f_scale, f_x, f_y, f_ang = _refine_scale_near(
+                        best_gx, best_gy, best_s, best_ang, is_rotating=True
+                    )
+                    rot_best = (f_sc, margin_r, f_scale, f_x, f_y, f_ang)
+
+        # 汇总最优候选并执行严格的防误锁门控：
+        # 传送落地时小地图中心旁常紧邻大面积蓝色传送锚点图标，适度放宽中置信下限至 0.50（在状态机需 2 帧一致确认）
+        chosen_mode = fail_mode
+        chosen_sc = 0.0
+        chosen_margin = 0.0
+        chosen_scale = float(scale or 1.0)
+        chosen_x = 0.0
+        chosen_y = 0.0
+        chosen_rot = 0.0
+
+        if req_mode == "north_up" and north_best is not None:
+            chosen_sc, chosen_margin, chosen_scale, chosen_x, chosen_y = north_best
+            chosen_mode = "north_up"
+        elif req_mode == "rotating" and rot_best is not None:
+            chosen_sc, chosen_margin, chosen_scale, chosen_x, chosen_y, chosen_rot = rot_best
+            chosen_mode = "rotating"
+        elif req_mode == "auto":
+            n_sc = north_best[0] if north_best is not None else -1.0
+            r_sc = rot_best[0] if rot_best is not None else -1.0
+            if (
+                rot_best is not None
+                and r_sc >= 0.50
+                and r_sc > n_sc + 0.06
+                and _min_angle_from_north(rot_best[5]) > 10.0
+            ):
+                chosen_sc, chosen_margin, chosen_scale, chosen_x, chosen_y, chosen_rot = rot_best
+                chosen_mode = "rotating"
+            elif north_best is not None:
+                chosen_sc, chosen_margin, chosen_scale, chosen_x, chosen_y = north_best
+                chosen_mode = "north_up"
+            elif rot_best is not None:
+                chosen_sc, chosen_margin, chosen_scale, chosen_x, chosen_y, chosen_rot = rot_best
+                chosen_mode = "rotating" if _min_angle_from_north(rot_best[5]) > 10.0 else "north_up"
+                if chosen_mode == "north_up":
+                    chosen_rot = 0.0
+
+        accepted = chosen_sc >= 0.50 and (chosen_margin >= 0.08 or chosen_sc >= 0.68)
+        if not accepted:
+            return GlobalMinimapMatch(
+                matched=False,
+                map_x=chosen_x,
+                map_y=chosen_y,
+                scale=chosen_scale,
+                mode=chosen_mode,
+                confidence=max(0.0, chosen_sc),
+                margin=chosen_margin,
+                heading_deg=None,
+                map_rot_deg=chosen_rot,
+            )
+
+        heading = self._extract_world_heading(
+            minimap_bgr, chosen_x, chosen_y, chosen_scale, chosen_mode, chosen_rot
+        )
+        return GlobalMinimapMatch(
+            matched=True,
+            map_x=chosen_x,
+            map_y=chosen_y,
+            scale=chosen_scale,
+            mode=chosen_mode,
+            confidence=chosen_sc,
+            margin=chosen_margin,
+            heading_deg=heading,
+            map_rot_deg=chosen_rot,
         )
 
     def estimate_heading(
@@ -690,24 +1326,49 @@ class MinimapTracker:
         map_x: float,
         map_y: float,
         scale: float,
+        mode: str = "north_up",
+        map_rot_deg: float = 0.0,
     ) -> float | None:
         """在不执行模板匹配的情况下轻量估算当前位置处的玩家朝向（供原地转身使用）。"""
         if minimap_bgr is None or minimap_bgr.size == 0:
             return None
-        ref_patch = self._extract_aligned_ref(map_x, map_y, scale, minimap_bgr.shape[:2])
-        return extract_center_heading(minimap_bgr, map_ref_bgr=ref_patch)
+        return self._extract_world_heading(minimap_bgr, map_x, map_y, scale, mode, map_rot_deg)
 
     def _extract_aligned_ref(
-        self, map_x: float, map_y: float, scale: float, target_hw: tuple[int, int]
+        self,
+        map_x: float,
+        map_y: float,
+        scale: float,
+        target_hw: tuple[int, int],
+        map_rot_deg: float = 0.0,
     ) -> np.ndarray | None:
         th, tw = target_hw
         half_w = int(round(tw * scale * 0.5))
         half_h = int(round(th * scale * 0.5))
-        x0 = int(round(map_x)) - half_w
-        y0 = int(round(map_y)) - half_h
-        x1 = x0 + half_w * 2
-        y1 = y0 + half_h * 2
+        if abs(map_rot_deg) <= 0.5:
+            x0 = int(round(map_x)) - half_w
+            y0 = int(round(map_y)) - half_h
+            x1 = x0 + half_w * 2
+            y1 = y0 + half_h * 2
+            if x0 < 0 or y0 < 0 or x1 > MAP_WIDTH or y1 > MAP_HEIGHT or x1 <= x0 or y1 <= y0:
+                return None
+            crop = self._assets.bgr[y0:y1, x0:x1]
+            return cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+
+        # 旋转模式下先裁出足够大的外接正方形，旋转 +map_rot_deg（CCW）后再取中心与小地图 1:1 对齐
+        pad_r = int(math.ceil(math.hypot(half_w, half_h))) + 2
+        x0 = int(round(map_x)) - pad_r
+        y0 = int(round(map_y)) - pad_r
+        x1 = int(round(map_x)) + pad_r
+        y1 = int(round(map_y)) + pad_r
         if x0 < 0 or y0 < 0 or x1 > MAP_WIDTH or y1 > MAP_HEIGHT or x1 <= x0 or y1 <= y0:
             return None
-        crop = self._assets.bgr[y0:y1, x0:x1]
+        big_crop = self._assets.bgr[y0:y1, x0:x1]
+        bh, bw = big_crop.shape[:2]
+        M = cv2.getRotationMatrix2D((bw * 0.5, bh * 0.5), float(map_rot_deg), 1.0)
+        rot = cv2.warpAffine(big_crop, M, (bw, bh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        cx_r, cy_r = bw // 2, bh // 2
+        crop = rot[cy_r - half_h : cy_r + half_h, cx_r - half_w : cx_r + half_w]
+        if crop.size == 0:
+            return None
         return cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)

@@ -2,7 +2,7 @@
   "monitor_index": 1,
   "minimap_roi": null,
   "minimap_scale": null,
-  "minimap_mode": "north_up",
+  "minimap_mode": "auto",
   "track_hz": 8.0,
   "confidence_threshold": 0.42,
   "max_jump_px": 180.0,
