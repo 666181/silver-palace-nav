@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from tracker.config import AppConfig, px_to_leaflet
+from tracker.minimap_tracker import extract_center_heading
 
 
 @dataclass(frozen=True)
@@ -39,11 +40,9 @@ class PoseMessage:
 
 
 def _smooth_angle_deg(prev_deg: float, new_deg: float, alpha: float) -> float:
-    p_rad = math.radians(prev_deg)
-    n_rad = math.radians(new_deg)
-    x = (1.0 - alpha) * math.cos(p_rad) + alpha * math.cos(n_rad)
-    y = (1.0 - alpha) * math.sin(p_rad) + alpha * math.sin(n_rad)
-    return float(math.degrees(math.atan2(y, x)) % 360.0)
+    """按最短圆弧对罗盘角度做平滑插值，避免 180° 掉头时向量抵消回退到 0°。"""
+    delta = (new_deg - prev_deg + 180.0) % 360.0 - 180.0
+    return float((prev_deg + alpha * delta) % 360.0)
 
 
 def _gray_thumb(bgr: np.ndarray, size: tuple[int, int]) -> np.ndarray | None:
@@ -111,6 +110,12 @@ class NavStateMachine:
         with self._lock:
             return self._scale
 
+    @property
+    def lock_confirmed(self) -> bool:
+        """Whether two consecutive big-map frames agreed on the player position."""
+        with self._lock:
+            return bool(self._lock_confirmed)
+
     def wants_bigmap_frame(self, elapsed_since_last_big: float) -> bool:
         """Decide whether a full-screen big-map grab is needed now (avoids SIFT during healthy tracking)."""
         with self._lock:
@@ -143,6 +148,24 @@ class NavStateMachine:
             self._bigmap_holding = False
             self._last_mini_thumb = None
             self._last_pose = self._make_pose(0)
+
+    def _update_heading(self, new_deg: float, *, is_move_fallback: bool = False) -> None:
+        """按转向幅度自适应平滑玩家朝向：微抖稳态收敛，大角度转向快速跟手。"""
+        norm_deg = float(new_deg % 360.0)
+        if not self._has_heading:
+            self._heading = norm_deg
+            self._has_heading = True
+            return
+        abs_delta = abs((norm_deg - self._heading + 180.0) % 360.0 - 180.0)
+        if is_move_fallback:
+            alpha = 0.40
+        elif abs_delta < 6.0:
+            alpha = 0.35
+        elif abs_delta < 25.0:
+            alpha = 0.55
+        else:
+            alpha = 0.72
+        self._heading = _smooth_angle_deg(self._heading, norm_deg, alpha=alpha)
 
     def _make_pose(self, now_ms: int) -> PoseMessage:
         lat, lng = px_to_leaflet(self._x, self._y)
@@ -335,6 +358,15 @@ class NavStateMachine:
                     and self._last_mini_thumb is not None
                     and float(np.mean(cv2.absdiff(mini_thumb, self._last_mini_thumb))) < 1.8
                 ):
+                    # 玩家原地转身时整张小地图缩略图差异极小，跳过模板匹配但仍轻量刷新中心朝向
+                    if self._mode == "north_up":
+                        est_fn = getattr(self._mini, "estimate_heading", None)
+                        if callable(est_fn):
+                            still_heading = est_fn(minimap_bgr, self._x, self._y, self._scale)
+                        else:
+                            still_heading = extract_center_heading(minimap_bgr)
+                        if still_heading is not None:
+                            self._update_heading(still_heading)
                     return self._make_pose(now_ms)
 
                 res = self._mini.track(
@@ -366,18 +398,10 @@ class NavStateMachine:
                         self._y = (1.0 - alpha) * self._y + alpha * res.map_y
 
                     if res.heading_deg is not None:
-                        if not self._has_heading:
-                            self._heading = res.heading_deg
-                            self._has_heading = True
-                        else:
-                            self._heading = _smooth_angle_deg(self._heading, res.heading_deg, alpha=0.5)
+                        self._update_heading(res.heading_deg)
                     elif jump >= 4.0:
                         move_deg = math.degrees(math.atan2(res.map_x - prev_x, -(res.map_y - prev_y))) % 360.0
-                        if not self._has_heading:
-                            self._heading = move_deg
-                            self._has_heading = True
-                        else:
-                            self._heading = _smooth_angle_deg(self._heading, move_deg, alpha=0.4)
+                        self._update_heading(move_deg, is_move_fallback=True)
 
                     self._confidence = res.confidence
                     self._miss_count = 0

@@ -162,7 +162,14 @@ def detect_golden_player_icon(
             continue
         dark_sides = sum(1 for r in side_ratios if r >= 0.25)
         overall_dark = float(np.mean(side_ratios))
-        if dark_sides < 3 or overall_dark < 0.35:
+        # Newer map UI builds render the player chevron as an open cream arrow
+        # without a fully enclosed dark badge.  With a warped reference image
+        # available, the diff gate already rejects static map artwork, so allow
+        # the two-sided shadow variant while keeping the stricter legacy rule
+        # for standalone colour-only detection.
+        min_dark_sides = 2 if max_diff is not None else 3
+        min_overall_dark = 0.25 if max_diff is not None else 0.35
+        if dark_sides < min_dark_sides or overall_dark < min_overall_dark:
             continue
 
         cx_norm = float(centroids[idx][0]) + x0

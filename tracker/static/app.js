@@ -86,11 +86,11 @@
     if (e.target === $("modal-backdrop")) closeModal();
   });
 
-  function formatPose(pose) {
+  function formatPose(pose, lockConfirmed) {
     if (!pose) return t("st_loading");
     const st = pose.state || "idle";
     if (st === "tracking") return t("st_tracking", { x: Math.round(pose.x), y: Math.round(pose.y) });
-    if (st === "locking") return t("st_locking");
+    if (st === "locking") return lockConfirmed ? t("st_lock_confirmed") : t("st_locking");
     if (st === "calibrating") return t("st_calibrating");
     if (st === "paused") return t("st_paused");
     if (st === "lost") return t("st_lost");
@@ -116,9 +116,26 @@
     }
     const pose = st.pose || {};
     const pState = pose.state || "idle";
-    $("st-dot").className = "dot " + pState;
-    $("st-text").textContent = formatPose(pose);
-    $("st-backend").textContent = st.backend === "winrt" ? "WinRT WGC" : (st.backend || "Ready");
+    const game = st.game || null;
+    const isGameWinMode = Boolean(game && game.capture_mode === "game_window");
+    if (isGameWinMode && !game.running) {
+      $("st-dot").className = "dot idle";
+      $("st-text").textContent = t("st_waiting_game", { proc: game.process_name || "SilverPalaceClient-Win64-Shipping.exe" });
+      $("st-backend").textContent = t("backend_waiting_game");
+    } else if (isGameWinMode && game.minimized) {
+      $("st-dot").className = "dot paused";
+      $("st-text").textContent = t("st_game_minimized");
+      $("st-backend").textContent = t("backend_game_minimized");
+    } else {
+      $("st-dot").className = "dot " + pState;
+      $("st-text").textContent = formatPose(pose, Boolean(st.lock_confirmed));
+      if (isGameWinMode && st.backend === "winrt_window") {
+        const resTag = game.width > 0 && game.height > 0 ? ` · ${game.width}×${game.height}` : "";
+        $("st-backend").textContent = t("backend_winrt_window") + resTag;
+      } else {
+        $("st-backend").textContent = st.backend === "winrt" ? "WinRT WGC" : (st.backend || "Ready");
+      }
+    }
     $("btn-pause").textContent = pState === "paused" ? t("btn_resume") : t("btn_pause");
 
     // Progress
@@ -437,11 +454,64 @@
     );
   };
 
-  // Live 2Hz radar thumbnail refresh
-  setInterval(() => {
+  // 雷达预览：可见性感知 + ETag 条件请求 + Blob 双缓冲串行刷新，避免后台空转、重复编码与切帧闪烁
+  (function startRadarPreviewLoop() {
     const img = $("radar-img");
-    if (img) img.src = "/api/frame.jpg?t=" + Date.now();
-  }, 600);
+    if (!img) return;
+    let timer = null;
+    let inFlight = false;
+    let lastEtag = "";
+    let currentObjUrl = "";
+
+    function scheduleNext(delayMs) {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      timer = setTimeout(fetchFrame, delayMs);
+    }
+
+    async function fetchFrame() {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        const headers = lastEtag ? { "If-None-Match": lastEtag } : {};
+        const resp = await fetch("/api/frame.jpg", { cache: "no-store", headers });
+        if (resp.status === 304 || !resp.ok) return;
+        const etag = resp.headers.get("ETag") || "";
+        const blob = await resp.blob();
+        if (!blob || blob.size === 0) return;
+        const nextUrl = URL.createObjectURL(blob);
+        const pre = new Image();
+        pre.onload = () => {
+          img.src = nextUrl;
+          if (currentObjUrl) URL.revokeObjectURL(currentObjUrl);
+          currentObjUrl = nextUrl;
+          if (etag) lastEtag = etag;
+        };
+        pre.onerror = () => {
+          URL.revokeObjectURL(nextUrl);
+        };
+        pre.src = nextUrl;
+      } catch (_e) {
+        // 请求失败时保留上一帧画面，等待下次轮询恢复
+      } finally {
+        inFlight = false;
+        scheduleNext(600);
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(timer);
+      } else {
+        fetchFrame();
+      }
+    });
+    window.addEventListener("beforeunload", () => {
+      if (currentObjUrl) URL.revokeObjectURL(currentObjUrl);
+    });
+
+    fetchFrame();
+  })();
 
   // Control WebSocket (live state + clean window-close lifecycle)
   function connectControl() {
@@ -457,6 +527,22 @@
       setTimeout(connectControl, 800);
     };
   }
+
+  // 高 DPI 或旧配置文件导致独立 App 窗口偏小时，按当前屏幕逻辑可用区自动补足初始尺寸
+  (function ensureReadableAppWindow() {
+    try {
+      const availW = Number(window.screen && window.screen.availWidth) || 0;
+      const availH = Number(window.screen && window.screen.availHeight) || 0;
+      if (availW < 960 || availH < 680) return;
+      if (window.innerWidth < 940 || window.innerHeight < 700) {
+        const targetW = Math.min(1080, availW - 40);
+        const targetH = Math.min(760, availH - 40);
+        if (targetW > window.outerWidth || targetH > window.outerHeight) {
+          window.resizeTo(targetW, targetH);
+        }
+      }
+    } catch (_e) {}
+  })();
 
   connectControl();
 })();

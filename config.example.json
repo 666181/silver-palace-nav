@@ -3,12 +3,14 @@
   "minimap_roi": null,
   "minimap_scale": null,
   "minimap_mode": "north_up",
-  "track_hz": 4.0,
+  "track_hz": 8.0,
   "confidence_threshold": 0.42,
   "max_jump_px": 180.0,
   "ema_alpha": 0.45,
   "host": "127.0.0.1",
   "port": 18765,
   "auto_mark_chests": true,
-  "language": "auto"
+  "language": "auto",
+  "capture_mode": "game_window",
+  "game_process_name": "SilverPalaceClient-Win64-Shipping.exe"
 }
