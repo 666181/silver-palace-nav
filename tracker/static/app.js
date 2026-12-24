@@ -2,13 +2,53 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
+  const i18n = globalThis.__SP_NAV_I18N__;
+  const t = (k, v) => (i18n ? i18n.t(k, v) : k);
 
+  let lastStateObj = null;
   let lastLanState = { enabled: false, lan_ip: null, pair_url: "", pair_code: "" };
   let lastAutoMark = { enabled: true, ready: true, count: 0, can_undo: false, last_event: null, pending_confirm: null };
   let lastQrUrl = "";
   let monitorsPopulated = false;
   let ipsPopulated = false;
+  let langSyncedFromServer = false;
   let toastTimer = null;
+
+  function populateLangSelector() {
+    const sel = $("sel-lang");
+    if (!sel || !i18n) return;
+    sel.innerHTML = "";
+    for (const opt of i18n.OPTIONS) {
+      const o = document.createElement("option");
+      o.value = opt.code;
+      o.textContent = opt.label;
+      if (opt.code === i18n.getPref()) o.selected = true;
+      sel.appendChild(o);
+    }
+    sel.onchange = async () => {
+      const next = sel.value || "auto";
+      i18n.setLang(next);
+      applyTranslations();
+      try {
+        await postJson("/api/ui/language", { language: next });
+        showToast(t("toast_lang_changed"));
+      } catch (_e) {}
+    };
+  }
+
+  function applyTranslations() {
+    if (!i18n) return;
+    i18n.applyDom(document);
+    document.title = t("app_page_title");
+    monitorsPopulated = false;
+    if (lastStateObj) applyState(lastStateObj);
+  }
+
+  populateLangSelector();
+  if (i18n) {
+    i18n.applyDom(document);
+    document.title = t("app_page_title");
+  }
 
   function showToast(msg, ms) {
     const el = $("toast");
@@ -47,14 +87,15 @@
   });
 
   function formatPose(pose) {
-    if (!pose) return "正在启动视觉引擎...";
+    if (!pose) return t("st_loading");
     const st = pose.state || "idle";
-    if (st === "tracking") return `定位追踪中 (${Math.round(pose.x)}, ${Math.round(pose.y)})`;
-    if (st === "locking") return "正在识别大地图锁点...";
-    if (st === "paused") return "已手动暂停追踪";
-    if (st === "lost") return "暂时丢锁 · 游戏内按 M 重锁";
-    if (st === "loading") return "正在加载 6144×4096 底图与标点缓存...";
-    return "等待游戏内按 M 打开大地图锁点";
+    if (st === "tracking") return t("st_tracking", { x: Math.round(pose.x), y: Math.round(pose.y) });
+    if (st === "locking") return t("st_locking");
+    if (st === "calibrating") return t("st_calibrating");
+    if (st === "paused") return t("st_paused");
+    if (st === "lost") return t("st_lost");
+    if (st === "loading") return t("st_loading");
+    return t("st_idle");
   }
 
   function formatPairCode(code) {
@@ -63,12 +104,22 @@
   }
 
   function applyState(st) {
+    lastStateObj = st;
+    if (i18n && !langSyncedFromServer && typeof st.language === "string" && st.language) {
+      langSyncedFromServer = true;
+      if (st.language !== i18n.getPref()) {
+        i18n.setLang(st.language, true);
+        i18n.applyDom(document);
+        document.title = t("app_page_title");
+        if ($("sel-lang")) $("sel-lang").value = i18n.getPref();
+      }
+    }
     const pose = st.pose || {};
     const pState = pose.state || "idle";
     $("st-dot").className = "dot " + pState;
     $("st-text").textContent = formatPose(pose);
     $("st-backend").textContent = st.backend === "winrt" ? "WinRT WGC" : (st.backend || "Ready");
-    $("btn-pause").textContent = pState === "paused" ? "继续" : "暂停";
+    $("btn-pause").textContent = pState === "paused" ? t("btn_resume") : t("btn_pause");
 
     // Progress
     const sc = Number(st.surface_collected_count || 0);
@@ -76,18 +127,20 @@
     const totAll = Number(st.total_collected || 0);
     const pct = stot > 0 ? Math.round((sc / stot) * 1000) / 10 : 0;
     $("prog-col").textContent = String(sc);
-    $("prog-tot").textContent = `/ ${stot} 地表点位`;
+    $("prog-tot").textContent = t("prog_surface_unit", { total: stot });
     $("prog-pct").textContent = `${pct}%`;
     $("prog-fill").style.width = `${Math.min(100, pct)}%`;
-    $("prog-extra").textContent = totAll > sc ? `含室内共 ${totAll} 项` : "";
-    if (st.sync_status) $("sync-text").textContent = st.sync_status;
+    $("prog-extra").textContent = totAll > sc ? t("prog_extra_indoor", { total: totAll }) : "";
+    if (st.sync_status && (i18n ? i18n.getLang().startsWith("zh") : true)) {
+      $("sync-text").textContent = st.sync_status;
+    }
 
     // Radar stats
-    $("stat-lb").textContent = `${st.clients_loopback || 0} 台`;
-    $("stat-lan").textContent = `${st.clients_lan || 0} 台`;
-    $("radar-scale").textContent = st.scale ? `比例 ${st.scale}x` : "待自动标定";
+    $("stat-lb").textContent = t("stat_unit", { n: st.clients_loopback || 0 });
+    $("stat-lan").textContent = t("stat_unit", { n: st.clients_lan || 0 });
+    $("radar-scale").textContent = st.scale ? t("radar_scale_fmt", { scale: st.scale }) : t("radar_scale_pending");
 
-    // Auto-mark chest status
+    // Auto-mark status
     const am = st.auto_mark || { enabled: true, ready: true, count: 0, can_undo: false, last_event: null, pending_confirm: null };
     lastAutoMark = am;
     if ($("automark-switch")) {
@@ -95,11 +148,11 @@
     }
     if ($("automark-sub")) {
       if (!am.enabled) {
-        $("automark-sub").textContent = "已关闭（仅手动或批量标注）";
+        $("automark-sub").textContent = t("automark_sub_off");
       } else if (am.last_event && am.last_event.name) {
-        $("automark-sub").textContent = `本次已标 ${am.count} 个 · 最近：${am.last_event.name}`;
+        $("automark-sub").textContent = t("automark_sub_count", { count: am.count, name: am.last_event.name });
       } else {
-        $("automark-sub").textContent = "开启中 · 丢锁或不确定时会先弹窗询问";
+        $("automark-sub").textContent = t("automark_sub_on");
       }
     }
     if ($("btn-automark-undo")) {
@@ -108,8 +161,8 @@
     if ($("automark-confirm")) {
       const pc = am.pending_confirm;
       if (pc && pc.marker_id) {
-        const lbl = pc.region ? `${pc.name || "点位"}（${pc.region}）` : (pc.name || "点位");
-        $("automark-confirm-text").textContent = `检测到奖励：是否标记「${lbl}」？（${pc.reason || "请确认"}）`;
+        const lbl = pc.region ? `${pc.name || ""} (${pc.region})` : (pc.name || "");
+        $("automark-confirm-text").textContent = t("automark_confirm_msg", { label: lbl, reason: pc.reason || "" });
         $("automark-confirm").style.display = "flex";
       } else {
         $("automark-confirm").style.display = "none";
@@ -123,7 +176,7 @@
       for (const m of st.monitors) {
         const opt = document.createElement("option");
         opt.value = String(m.index);
-        opt.textContent = `显示器 #${m.index} (${m.width}×${m.height})`;
+        opt.textContent = t("monitor_label", { index: m.index, w: m.width, h: m.height });
         if (m.index === st.monitor_index) opt.selected = true;
         sel.appendChild(opt);
       }
@@ -177,7 +230,7 @@
   $("btn-open-map").onclick = async () => {
     try {
       await postJson("/api/ui/open-map");
-      showToast("已在浏览器打开原版完整副屏地图");
+      showToast(t("toast_opened_map"));
     } catch (e) {
       window.open("/gucia/", "_blank");
     }
@@ -186,13 +239,7 @@
   $("btn-open-debug").onclick = () => postJson("/api/ui/open-debug").catch(() => window.open("/debug", "_blank"));
 
   $("btn-ext-help").onclick = () => {
-    openModal(
-      "原站 Chrome 扩展兼容说明",
-      `<p>本软件点击「在浏览器打开副屏地图」即可免装插件使用 100% 完整原版 Gucia 地图。</p>
-       <p>如果你仍习惯直接访问 <b>gucia-library.pages.dev</b> 官方网站，本软件后台依然完全兼容原扩展：</p>
-       <div class="code-box">1. 打开 chrome://extensions 并开启「开发者模式」<br>2. 点击「加载未打包的扩展程序」，选择本项目内的 extension 文件夹<br>3. 打开官方网页即可自动连接</div>`,
-      [{ label: "知道了", cls: "btn-gold" }]
-    );
+    openModal(t("modal_ext_title"), t("modal_ext_body"), [{ label: t("modal_ok"), cls: "btn-gold" }]);
   };
 
   async function toggleLan(enable) {
@@ -203,9 +250,9 @@
         lastQrUrl = res.lan.pair_url || "";
         $("qr-frame").innerHTML = res.qr_svg;
       }
-      showToast(enable ? `手机无线副屏已开启 (${ip})` : "已关闭手机无线副屏并断开局域网");
+      showToast(enable ? t("toast_lan_on", { ip }) : t("toast_lan_off"));
     } catch (e) {
-      showToast("操作失败：" + e.message, 3500);
+      showToast(e.message, 3500);
     }
   }
 
@@ -219,9 +266,9 @@
     if (!lastLanState.pair_url) return;
     try {
       await navigator.clipboard.writeText(lastLanState.pair_url);
-      showToast("已复制手机配对链接");
+      showToast(t("toast_copied_url"));
     } catch (_e) {
-      showToast("复制失败，请直接扫码");
+      showToast(t("toast_copy_fail"));
     }
   };
 
@@ -229,15 +276,15 @@
     try {
       await postJson("/api/lan/rotate");
       lastQrUrl = "";
-      showToast("已刷新令牌与 6 位配对码，旧手机已断开");
+      showToast(t("toast_rotated"));
     } catch (e) {
-      showToast("刷新失败：" + e.message);
+      showToast(e.message);
     }
   };
 
   $("btn-relock").onclick = () =>
     postJson("/api/command", { action: "lock_bigmap" })
-      .then(() => showToast("已触发重锁，请在游戏内按一次 M"))
+      .then(() => showToast(t("toast_relock")))
       .catch((e) => showToast(e.message));
 
   $("btn-pause").onclick = () =>
@@ -245,17 +292,17 @@
 
   $("btn-roi").onclick = () =>
     postJson("/api/ui/select-roi")
-      .then(() => showToast("已打开主屏框选器：拖动红金框选定小地图后按 Enter 确认"))
-      .catch((e) => showToast("启动框选器失败：" + e.message));
+      .then(() => showToast(t("toast_roi_opened")))
+      .catch((e) => showToast(e.message));
 
   if ($("automark-toggle-wrap")) {
     $("automark-toggle-wrap").onclick = async () => {
       const next = !lastAutoMark.enabled;
       try {
         await postJson("/api/ui/auto-mark", { enabled: next });
-        showToast(next ? "已开启开箱/清怪自动标点（丢锁时保守弹窗确认）" : "已关闭开箱/清怪自动标点");
+        showToast(next ? t("toast_automark_on") : t("toast_automark_off"));
       } catch (e) {
-        showToast("切换失败：" + e.message);
+        showToast(e.message);
       }
     };
   }
@@ -264,7 +311,7 @@
     $("btn-automark-undo").onclick = async () => {
       try {
         const r = await postJson("/api/auto-mark/undo");
-        showToast(`已撤销自动标点：${(r.undone && r.undone.name) || "点位"}`);
+        showToast(t("toast_automark_undone", { name: (r.undone && r.undone.name) || "" }));
       } catch (e) {
         showToast(e.message);
       }
@@ -276,7 +323,7 @@
       const mid = lastAutoMark.pending_confirm ? lastAutoMark.pending_confirm.marker_id : "";
       try {
         const r = await postJson("/api/auto-mark/confirm", { marker_id: mid });
-        showToast(`已确认标记：${(r.confirmed && r.confirmed.name) || "点位"}`);
+        showToast(t("toast_automark_confirmed", { name: (r.confirmed && r.confirmed.name) || "" }));
       } catch (e) {
         showToast(e.message);
       }
@@ -288,7 +335,7 @@
       const mid = lastAutoMark.pending_confirm ? lastAutoMark.pending_confirm.marker_id : "";
       try {
         await postJson("/api/auto-mark/dismiss", { marker_id: mid });
-        showToast("已忽略本次候选点位");
+        showToast(t("toast_automark_dismissed"));
       } catch (e) {
         showToast(e.message);
       }
@@ -298,13 +345,13 @@
   $("sel-monitor").onchange = () => {
     const idx = Number($("sel-monitor").value);
     postJson("/api/ui/switch-monitor", { monitor_index: idx })
-      .then(() => showToast(`已切换抓屏至显示器 #${idx}`))
-      .catch((e) => showToast("切换失败：" + e.message));
+      .then(() => showToast(t("toast_monitor_switched", { idx })))
+      .catch((e) => showToast(e.message));
   };
 
   $("btn-export").onclick = () => {
     window.location.href = "/api/progress/export";
-    showToast("正在导出 Gucia 互通进度 JSON...");
+    showToast(t("toast_exporting"));
   };
 
   $("btn-import").onclick = () => {
@@ -321,18 +368,17 @@
         return;
       }
       openModal(
-        "选择进度导入模式",
-        `<p>已选择文件：<b>${f.name}</b></p>
-         <p>• <b>合并导入（推荐）</b>：保留当前软件已有已清记录，补上文件里新增的已清项。<br>• <b>覆盖恢复</b>：与 Gucia 原版一致，完全替换为该备份文件。</p>`,
+        t("modal_import_title"),
+        t("modal_import_body", { file: f.name }),
         [
-          { label: "取消" },
+          { label: t("modal_cancel") },
           {
-            label: "覆盖恢复",
+            label: t("modal_import_replace"),
             cls: "btn-danger",
             onClick: () => runImport(parsed, "replace"),
           },
           {
-            label: "合并导入（推荐）",
+            label: t("modal_import_merge"),
             cls: "btn-gold",
             onClick: () => runImport(parsed, "merge"),
           },
@@ -375,16 +421,16 @@
 
   $("btn-clear").onclick = () => {
     openModal(
-      "确认清空全部进度",
-      "<p>确定要清空所有已清点位进度吗？清空后电脑副屏与手机副屏会同步归零，建议先点击「导出 Gucia JSON」留一份备份。</p>",
+      t("modal_clear_title"),
+      t("modal_clear_body"),
       [
-        { label: "取消" },
+        { label: t("modal_cancel") },
         {
-          label: "确认清空",
+          label: t("modal_clear_confirm"),
           cls: "btn-danger",
           onClick: () =>
             postJson("/api/progress", { action: "clear" })
-              .then(() => showToast("已清空全部进度"))
+              .then(() => showToast(t("toast_cleared")))
               .catch((e) => showToast(e.message)),
         },
       ]

@@ -9,5 +9,6 @@
   "ema_alpha": 0.45,
   "host": "127.0.0.1",
   "port": 18765,
-  "auto_mark_chests": true
+  "auto_mark_chests": true,
+  "language": "auto"
 }

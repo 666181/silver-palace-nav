@@ -218,6 +218,7 @@ def create_app(
     on_control_clients_empty: Callable[[], None] | None = None,
     auto_marker: AutoChestMarker | None = None,
     on_toggle_auto_mark: Callable[[bool], dict[str, Any]] | None = None,
+    on_set_language: Callable[[str], str] | None = None,
 ) -> web.Application:
     app = web.Application()
     # Map WebSocket -> is_loopback
@@ -386,12 +387,13 @@ def create_app(
         )
 
     async def handle_static_ui_asset(request: web.Request) -> web.StreamResponse:
-        if not _is_loopback(request):
-            return web.Response(status=403, text="Loopback only")
         fname = request.match_info.get("filename", "")
+        if fname != "i18n.js" and not _is_loopback(request):
+            return web.Response(status=403, text="Loopback only")
         allowed = {
             "app.css": "text/css; charset=utf-8",
             "app.js": "application/javascript; charset=utf-8",
+            "i18n.js": "application/javascript; charset=utf-8",
         }
         ctype = allowed.get(fname)
         fpath = STATIC_DIR / fname
@@ -550,6 +552,23 @@ def create_app(
             status = auto_marker.get_status()
         return web.json_response({"ok": True, "auto_mark": status})
 
+    async def handle_ui_language(request: web.Request) -> web.Response:
+        if not _is_loopback(request) or not _is_allowed_origin(request, cfg.port, True):
+            return web.json_response({"ok": False, "error": "Loopback only"}, status=403)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        raw_lang = str(body.get("language", "auto")).strip() if isinstance(body, dict) else "auto"
+        allowed = {"auto", "zh-CN", "zh-TW", "en", "ja", "ko"}
+        lang = raw_lang if raw_lang in allowed else "auto"
+        if on_set_language is not None:
+            lang = on_set_language(lang)
+        else:
+            cfg.language = lang
+        await _broadcast_raw(json.dumps({"type": "language_sync", "language": lang}, ensure_ascii=False))
+        return web.json_response({"ok": True, "language": lang})
+
     async def handle_auto_mark_undo(request: web.Request) -> web.Response:
         is_lb = _is_loopback(request)
         if not _is_allowed_origin(request, cfg.port, is_lb):
@@ -624,6 +643,7 @@ def create_app(
             '\n  <script src="/sp-nav/page_hook.js"></script>'
         )
         bridge_inject = (
+            '\n  <script src="/sp-nav/i18n.js"></script>'
             '\n  <script src="/sp-nav/local_sync_bridge.js"></script>'
             '\n  <script src="/sp-nav/content_bridge.js"></script>'
         )
@@ -741,6 +761,7 @@ def create_app(
             "page_hook.js": (EXTENSION_DIR / "page_hook.js", "application/javascript; charset=utf-8"),
             "content_bridge.js": (EXTENSION_DIR / "content_bridge.js", "application/javascript; charset=utf-8"),
             "hud.css": (EXTENSION_DIR / "hud.css", "text/css; charset=utf-8"),
+            "i18n.js": (STATIC_DIR / "i18n.js", "application/javascript; charset=utf-8"),
             "local_sync_bridge.js": (STATIC_DIR / "local_sync_bridge.js", "application/javascript; charset=utf-8"),
         }
         entry = mapping.get(fname)
@@ -960,6 +981,7 @@ def create_app(
             "surface_collected_count": snap["surface_collected_count"] if snap else 0,
             "clients": {"loopback": lb_n, "lan": lan_n, "total": lb_n + lan_n},
             "lan_enabled": bool(lan_info.get("enabled", False)),
+            "language": cfg.language,
         }
         if is_lb and auth_manager is not None:
             payload["pair_code"] = auth_manager.pair_code
@@ -1263,6 +1285,7 @@ def create_app(
     app.router.add_post("/api/ui/select-roi", handle_ui_select_roi)
     app.router.add_post("/api/ui/switch-monitor", handle_ui_switch_monitor)
     app.router.add_post("/api/ui/auto-mark", handle_ui_auto_mark)
+    app.router.add_post("/api/ui/language", handle_ui_language)
     app.router.add_post("/api/auto-mark/undo", handle_auto_mark_undo)
     app.router.add_post("/api/auto-mark/confirm", handle_auto_mark_confirm)
     app.router.add_post("/api/auto-mark/dismiss", handle_auto_mark_dismiss)
@@ -1512,6 +1535,7 @@ class NavEngineService:
                     on_control_clients_empty=(self.request_stop_async if self._auto_exit_on_control_close else None),
                     auto_marker=self.auto_marker,
                     on_toggle_auto_mark=self._toggle_auto_mark_from_ui,
+                    on_set_language=self._set_language_from_ui,
                 )
 
                 async def _boot() -> None:
@@ -1735,6 +1759,7 @@ class NavEngineService:
             "sync_status": self._last_sync_status,
             "lan": self.get_lan_status(),
             "auto_mark": self.auto_marker.get_status(),
+            "language": self.cfg.language,
             "mini_bgr": mini_bgr,
         }
 
@@ -1767,6 +1792,14 @@ class NavEngineService:
             self.cfg.auto_mark_chests = val
             save_config(self.cfg, self.config_path)
         return self.auto_marker.get_status()
+
+    def _set_language_from_ui(self, language: str) -> str:
+        allowed = {"auto", "zh-CN", "zh-TW", "en", "ja", "ko"}
+        lang = language if language in allowed else "auto"
+        with self._cfg_lock:
+            self.cfg.language = lang
+            save_config(self.cfg, self.config_path)
+        return lang
 
     def _get_control_state_for_web(self) -> dict[str, Any]:
         from tracker.capture import list_monitors

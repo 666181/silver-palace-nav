@@ -228,6 +228,9 @@
       ]);
       if (metaResp.ok) {
         const meta = await metaResp.json();
+        if (globalThis.__SP_NAV_I18N__ && meta && meta.language) {
+          globalThis.__SP_NAV_I18N__.setLang(meta.language);
+        }
         const isLoopback = Boolean(meta && meta.capabilities && meta.capabilities.is_loopback);
         if (!isLoopback) addLanLogoutButton();
       }
@@ -337,13 +340,15 @@
 
     const textWrap = document.createElement("span");
     textWrap.style.cssText = "line-height:1.4;";
-    const label = msg.region ? `${msg.name || "点位"}（${msg.region}）` : (msg.name || "点位");
+    const i18n = globalThis.__SP_NAV_I18N__;
+    const tr = (k, v) => (i18n ? i18n.t(k, v) : k);
+    const label = msg.region ? `${msg.name || ""} (${msg.region})` : (msg.name || "");
 
     if (msg.mode === "auto") {
-      textWrap.textContent = `✓ 已自动标点：${label}`;
+      textWrap.textContent = tr("map_am_auto", { label });
       el.appendChild(textWrap);
       el.appendChild(
-        makeToastBtn("撤销", false, async () => {
+        makeToastBtn(tr("btn_undo"), false, async () => {
           try {
             await fetch("/api/auto-mark/undo", { method: "POST" });
           } catch (_e) {}
@@ -353,11 +358,11 @@
       el.style.display = "flex";
       autoToastTimer = setTimeout(hideAutoToast, 6000);
     } else if (msg.mode === "confirm") {
-      const reason = msg.reason ? `（${msg.reason}）` : "";
-      textWrap.textContent = `检测到奖励：是否标记「${label}」？${reason}`;
+      const reason = msg.reason ? ` (${msg.reason})` : "";
+      textWrap.textContent = tr("map_am_confirm", { label, reason });
       el.appendChild(textWrap);
       el.appendChild(
-        makeToastBtn("确认已清", true, async () => {
+        makeToastBtn(tr("btn_confirm_yes"), true, async () => {
           try {
             await fetch("/api/auto-mark/confirm", {
               method: "POST",
@@ -369,7 +374,7 @@
         })
       );
       el.appendChild(
-        makeToastBtn("忽略", false, async () => {
+        makeToastBtn(tr("btn_confirm_no"), false, async () => {
           try {
             await fetch("/api/auto-mark/dismiss", {
               method: "POST",
@@ -383,7 +388,7 @@
       el.style.display = "flex";
       autoToastTimer = setTimeout(hideAutoToast, 12000);
     } else if (msg.mode === "undone") {
-      textWrap.textContent = `已撤销自动标点：${msg.name || "点位"}`;
+      textWrap.textContent = tr("map_am_undone", { name: msg.name || "" });
       el.appendChild(textWrap);
       el.style.display = "flex";
       autoToastTimer = setTimeout(hideAutoToast, 3000);

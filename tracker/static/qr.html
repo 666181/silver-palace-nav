@@ -19,19 +19,23 @@
 </head>
 <body>
   <div class="card">
-    <h1>📱 手机无线副屏扫码配对</h1>
-    <p>手机与电脑连接同一 Wi-Fi，扫码即可打开全屏导航地图（支持添加到主屏幕）</p>
+    <h1 data-i18n="qr_title">📱 手机无线副屏扫码配对</h1>
+    <p data-i18n="qr_desc">手机与电脑连接同一 Wi-Fi，扫码即可打开全屏导航地图（支持添加到主屏幕）</p>
     <div class="qr-box">{{QR_SVG}}</div>
-    <p>iOS 添加主屏幕后手动配对码：</p>
+    <p data-i18n="qr_code_tip">iOS 添加主屏幕后手动配对码：</p>
     <div class="code">{{PAIR_CODE}}</div>
     <div class="url" id="pair-url">{{PAIR_URL}}</div>
     <div class="row">
       <select id="ip-sel"></select>
-      <button id="btn-copy" class="gold" type="button">复制链接</button>
-      <button id="btn-rotate" type="button">刷新令牌</button>
+      <button id="btn-copy" class="gold" type="button" data-i18n="btn_copy_url">复制链接</button>
+      <button id="btn-rotate" type="button" data-i18n="btn_rotate_lan">刷新令牌</button>
     </div>
   </div>
+  <script src="/static/i18n.js"></script>
   <script>
+    const i18n = globalThis.__SP_NAV_I18N__;
+    const t = (k, v) => (i18n ? i18n.t(k, v) : k);
+    if (i18n) { i18n.applyDom(document); document.title = t("qr_title"); }
     const ips = {{IP_OPTIONS_JSON}};
     const cur = "{{SELECTED_IP}}";
     const sel = document.getElementById("ip-sel");
@@ -48,7 +52,7 @@
     document.getElementById("btn-copy").onclick = async () => {
       try {
         await navigator.clipboard.writeText(document.getElementById("pair-url").textContent);
-        alert("已复制局域网配对链接");
+        alert(t("toast_copied_url"));
       } catch (_e) {}
     };
     document.getElementById("btn-rotate").onclick = async () => {

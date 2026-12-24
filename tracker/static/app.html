@@ -20,25 +20,26 @@
         </div>
         <div>
           <div class="brand-title-row">
-            <span class="brand-title">白银之城 · 副屏导航</span>
-            <span class="ver-pill">v1.3</span>
+            <span class="brand-title" data-i18n="brand_title">白银之城 · 副屏导航</span>
+            <span class="ver-pill">v1.4</span>
           </div>
           <div class="status-line">
             <span id="st-dot" class="dot"></span>
-            <span id="st-text">正在连接视觉定位引擎...</span>
+            <span id="st-text" data-i18n="st_connecting">正在连接视觉定位引擎...</span>
             <span id="st-backend" class="backend-tag">WinRT</span>
           </div>
         </div>
       </div>
 
       <div class="top-actions">
-        <button id="btn-relock" class="btn btn-sm" type="button" title="游戏内打开大地图后重新锁点">
+        <button id="btn-relock" class="btn btn-sm" type="button" data-i18n-title="btn_relock_title" title="游戏内打开大地图后重新锁点">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>
-          重锁
+          <span data-i18n="btn_relock">重锁</span>
         </button>
-        <button id="btn-pause" class="btn btn-sm" type="button">暂停</button>
-        <button id="btn-roi" class="btn btn-sm" type="button">框选小地图</button>
-        <select id="sel-monitor" class="select-pill" title="选择游戏所在显示器"></select>
+        <button id="btn-pause" class="btn btn-sm" type="button" data-i18n="btn_pause">暂停</button>
+        <button id="btn-roi" class="btn btn-sm" type="button" data-i18n="btn_roi">框选小地图</button>
+        <select id="sel-monitor" class="select-pill" data-i18n-title="sel_monitor_title" title="选择游戏所在显示器"></select>
+        <select id="sel-lang" class="select-pill" data-i18n-title="sel_lang_title" title="切换界面语言" aria-label="Language"></select>
       </div>
     </header>
 
@@ -51,18 +52,18 @@
           <div class="card-head">
             <div class="card-title">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
-              电脑浏览器副屏
+              <span data-i18n="pc_card_title">电脑浏览器副屏</span>
             </div>
-            <span class="ver-pill">免装插件 · 原版完整</span>
+            <span class="ver-pill" data-i18n="pc_card_pill">免装插件 · 原版完整</span>
           </div>
-          <p class="card-desc">直接打开 100% 原版 Gucia Library（保留原版图标、AI 路线计算、地下地图与原作者支持），内置实时定位箭头与区域批清，并与手机共用同一份进度。</p>
+          <p class="card-desc" data-i18n="pc_card_desc">直接打开 100% 原版 Gucia Library（保留原版图标、AI 路线计算、地下地图与原作者支持），内置实时定位箭头与区域批清，并与手机共用同一份进度。</p>
           <button id="btn-open-map" class="btn btn-gold btn-lg" type="button">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-            在浏览器打开副屏地图
+            <span data-i18n="btn_open_map">在浏览器打开副屏地图</span>
           </button>
           <div class="link-row">
-            <button id="btn-open-debug" class="text-link" type="button">打开识别调试页</button>
-            <button id="btn-ext-help" class="text-link" type="button">仍想用原站 Chrome 扩展？</button>
+            <button id="btn-open-debug" class="text-link" type="button" data-i18n="btn_open_debug">打开识别调试页</button>
+            <button id="btn-ext-help" class="text-link" type="button" data-i18n="btn_ext_help">仍想用原站 Chrome 扩展？</button>
           </div>
         </div>
 
@@ -71,11 +72,11 @@
           <div class="card-head">
             <div class="card-title">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
-              手机 / 平板无线副屏
+              <span data-i18n="phone_card_title">手机 / 平板无线副屏</span>
             </div>
             <div class="lan-controls">
-              <select id="sel-ip" class="select-pill" title="选择本机局域网网卡 IP"></select>
-              <label class="switch-wrap" id="lan-toggle-wrap" title="开启或关闭局域网手机副屏">
+              <select id="sel-ip" class="select-pill" title="LAN IP"></select>
+              <label class="switch-wrap" id="lan-toggle-wrap">
                 <span id="lan-switch" class="switch"></span>
               </label>
             </div>
@@ -85,20 +86,20 @@
             <div class="lan-empty-ico">
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
             </div>
-            <p>没有第二台显示器？拨开右上角开关，iPhone / 安卓 / iPad 连同一 Wi-Fi 扫码即变无线全屏导航（同样保留完整原版地图功能）。</p>
-            <button id="btn-lan-enable-cta" class="btn btn-sm" type="button">立即开启手机无线副屏</button>
+            <p data-i18n="phone_empty_desc">没有第二台显示器？拨开右上角开关，iPhone / 安卓 / iPad 连同一 Wi-Fi 扫码即变无线全屏导航（同样保留完整原版地图功能）。</p>
+            <button id="btn-lan-enable-cta" class="btn btn-sm" type="button" data-i18n="btn_lan_enable">立即开启手机无线副屏</button>
           </div>
 
           <div id="lan-active" class="lan-active">
             <div id="qr-frame" class="qr-frame"></div>
             <div class="lan-meta">
-              <div class="pair-label">iOS 添加主屏幕手动配对码</div>
+              <div class="pair-label" data-i18n="pair_code_label">iOS 添加主屏幕手动配对码</div>
               <div id="pair-code" class="pair-code">------</div>
               <div class="lan-btn-row">
-                <button id="btn-copy-url" class="btn btn-sm btn-gold" type="button">复制链接</button>
-                <button id="btn-rotate-lan" class="btn btn-sm" type="button">刷新令牌</button>
+                <button id="btn-copy-url" class="btn btn-sm btn-gold" type="button" data-i18n="btn_copy_url">复制链接</button>
+                <button id="btn-rotate-lan" class="btn btn-sm" type="button" data-i18n="btn_rotate_lan">刷新令牌</button>
               </div>
-              <div class="lan-tip">首次开启若弹出 Windows 防火墙，请勾选「专用网络」允许访问；关闭开关会立即断开手机。</div>
+              <div class="lan-tip" data-i18n="lan_tip">首次开启若弹出 Windows 防火墙，请勾选「专用网络」允许访问；关闭开关会立即断开手机。</div>
             </div>
           </div>
         </div>
@@ -111,7 +112,7 @@
           <div class="card-head">
             <div class="card-title">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-              扫图进度与数据管理
+              <span data-i18n="prog_card_title">扫图进度与数据管理</span>
             </div>
             <span id="prog-pct" class="prog-pct">0%</span>
           </div>
@@ -123,21 +124,21 @@
           <div class="prog-track"><div id="prog-fill" class="prog-fill"></div></div>
 
           <div class="sync-bar">
-            <span id="sync-text" class="sync-text">正在检查 Gucia 网站标点更新...</span>
-            <button id="btn-refresh-assets" class="btn btn-sm" type="button">检查更新</button>
+            <span id="sync-text" class="sync-text" data-i18n="sync_checking">正在检查 Gucia 网站标点更新...</span>
+            <button id="btn-refresh-assets" class="btn btn-sm" type="button" data-i18n="btn_refresh_assets">检查更新</button>
           </div>
 
           <div class="io-grid">
             <button id="btn-export" class="btn" type="button">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-              导出 Gucia JSON
+              <span data-i18n="btn_export">导出 Gucia JSON</span>
             </button>
             <button id="btn-import" class="btn" type="button">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-              导入 Gucia JSON
+              <span data-i18n="btn_import">导入 Gucia JSON</span>
             </button>
-            <button id="btn-open-dir" class="btn" type="button">打开数据目录</button>
-            <button id="btn-clear" class="btn btn-danger" type="button">清空全部进度</button>
+            <button id="btn-open-dir" class="btn" type="button" data-i18n="btn_open_dir">打开数据目录</button>
+            <button id="btn-clear" class="btn btn-danger" type="button" data-i18n="btn_clear">清空全部进度</button>
           </div>
         </div>
 
@@ -146,26 +147,26 @@
           <div class="card-head">
             <div class="card-title">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="5"/></svg>
-              实时小地图雷达
+              <span data-i18n="radar_card_title">实时小地图雷达</span>
             </div>
-            <span id="radar-scale" class="ver-pill">待自动标定</span>
+            <span id="radar-scale" class="ver-pill" data-i18n="radar_scale_pending">待自动标定</span>
           </div>
 
           <div class="radar-body">
             <div class="radar-ring">
-              <img id="radar-img" src="/api/frame.jpg" alt="实时小地图画面" />
+              <img id="radar-img" src="/api/frame.jpg" alt="Minimap Radar" />
             </div>
             <div class="radar-stats">
-              <div class="stat-item"><span class="stat-k">已连电脑副屏</span><span id="stat-lb" class="stat-v">0 台</span></div>
-              <div class="stat-item"><span class="stat-k">已连手机副屏</span><span id="stat-lan" class="stat-v">0 台</span></div>
+              <div class="stat-item"><span class="stat-k" data-i18n="stat_pc">已连电脑副屏</span><span id="stat-lb" class="stat-v">0</span></div>
+              <div class="stat-item"><span class="stat-k" data-i18n="stat_phone">已连手机副屏</span><span id="stat-lan" class="stat-v">0</span></div>
               <div class="automark-row">
                 <div class="automark-info">
-                  <span class="stat-k">开箱/清怪自动标点</span>
-                  <span id="automark-sub" class="automark-sub">识别到奖励自动勾选（宝箱与探索）</span>
+                  <span class="stat-k" data-i18n="automark_title">开箱/清怪自动标点</span>
+                  <span id="automark-sub" class="automark-sub" data-i18n="automark_sub_on">开启中 · 丢锁或不确定时会先弹窗询问</span>
                 </div>
                 <div class="automark-ctrl">
-                  <button id="btn-automark-undo" class="btn btn-sm" type="button" style="display:none;">撤销</button>
-                  <label class="switch-wrap" id="automark-toggle-wrap" title="开启或关闭纯视觉开箱与清怪探索自动标点">
+                  <button id="btn-automark-undo" class="btn btn-sm" type="button" style="display:none;" data-i18n="btn_undo">撤销</button>
+                  <label class="switch-wrap" id="automark-toggle-wrap">
                     <span id="automark-switch" class="switch on"></span>
                   </label>
                 </div>
@@ -173,11 +174,11 @@
               <div id="automark-confirm" class="automark-confirm" style="display:none;">
                 <span id="automark-confirm-text"></span>
                 <div class="automark-confirm-btns">
-                  <button id="btn-automark-yes" class="btn btn-sm btn-gold" type="button">确认已清</button>
-                  <button id="btn-automark-no" class="btn btn-sm" type="button">忽略</button>
+                  <button id="btn-automark-yes" class="btn btn-sm btn-gold" type="button" data-i18n="btn_confirm_yes">确认已清</button>
+                  <button id="btn-automark-no" class="btn btn-sm" type="button" data-i18n="btn_confirm_no">忽略</button>
                 </div>
               </div>
-              <div class="mini-guide">进入游戏按一次 <b>M</b> 打开大地图锁点，关闭大地图即可跟跑。若雷达圆框偏移请点右上「框选小地图」。</div>
+              <div class="mini-guide" data-i18n-html="mini_guide">进入游戏按一次 <b>M</b> 打开大地图锁点，关闭大地图即可跟跑。若雷达圆框偏移请点右上「框选小地图」。</div>
             </div>
           </div>
         </div>
@@ -186,7 +187,7 @@
 
     <!-- Footer -->
     <footer class="footer">
-      <span>地图与标点数据来源：Gucia Library · 五号 Hyperlayer (MulanPSL-1.0) · 纯视觉截屏，零读内存零注入</span>
+      <span data-i18n="footer_attr">地图与标点数据来源：Gucia Library · 五号 Hyperlayer (MulanPSL-1.0) · 纯视觉截屏，零读内存零注入</span>
       <span id="toast" class="toast-pill"></span>
     </footer>
   </div>
@@ -202,6 +203,7 @@
     </div>
   </div>
 
+  <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

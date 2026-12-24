@@ -9,15 +9,29 @@
   const core = globalThis.__SP_NAV_CORE__;
   if (!core) return;
 
-  const STATE_LABEL = {
-    disconnected: "未连接本地服务",
-    idle: "请按 M 开一次大地图锁点",
-    locking: "正在识别大地图...",
-    calibrating: "正在标定小地图比例...",
-    tracking: "已锁定 · 跟随中",
-    lost: "已暂停（室内或遮挡）",
-    paused: "已手动暂停",
-  };
+  function tr(key, fallback, vars) {
+    const i18n = globalThis.__SP_NAV_I18N__;
+    if (i18n && typeof i18n.t === "function") return i18n.t(key, vars);
+    let s = fallback;
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) s = s.split("{" + k + "}").join(String(v));
+    }
+    return s;
+  }
+
+  function getStateLabel(st) {
+    const map = {
+      disconnected: ["hud_disconnected", "未连接本地服务"],
+      idle: ["hud_idle", "请按 M 开一次大地图锁点"],
+      locking: ["hud_locking", "正在识别大地图..."],
+      calibrating: ["hud_calibrating", "正在标定小地图比例..."],
+      tracking: ["hud_tracking", "已锁定 · 跟随中"],
+      lost: ["hud_lost", "已暂停（室内或遮挡）"],
+      paused: ["hud_paused", "已手动暂停"],
+    };
+    const e = map[st];
+    return e ? tr(e[0], e[1]) : st;
+  }
 
   let ws = null;
   let reconnectAttempt = 0;
@@ -170,12 +184,13 @@
         toUnmark += it.collected;
       }
     }
-    batchMarkBtn.textContent = `标为已清 (${toMark})`;
+    batchMarkBtn.textContent = tr("batch_mark", "标为已清 ({n})", { n: toMark });
     batchMarkBtn.disabled = toMark === 0;
-    batchUnmarkBtn.textContent = `标为未清 (${toUnmark})`;
+    batchUnmarkBtn.textContent = tr("batch_unmark", "标为未清 ({n})", { n: toUnmark });
     batchUnmarkBtn.disabled = toUnmark === 0;
+    batchUndoBtn.textContent = tr("batch_undo", "撤销上次");
     batchUndoBtn.disabled = !batchCanUndo;
-    batchUndoBtn.title = batchUndoSummary ? `撤销: ${batchUndoSummary}` : "撤销上次批量操作";
+    batchUndoBtn.title = batchUndoSummary ? `${tr("btn_undo", "撤销")}: ${batchUndoSummary}` : tr("batch_undo", "撤销上次");
   }
 
   function syncBatchCheckboxStates() {
@@ -403,13 +418,31 @@
     if (batchOpen) positionPopover();
   }
 
+  function refreshHudStaticLabels() {
+    const dbg = hud.querySelector(".sp-nav-debug");
+    if (dbg) dbg.textContent = tr("hud_debug", "调试");
+    const rTip = hud.querySelector("#sp-nav-reload span");
+    if (rTip) rTip.textContent = tr("hud_reload_tip", "扩展刚加载，请刷新接管地图");
+    const rBtn = hud.querySelector("#sp-nav-reload-btn");
+    if (rBtn) rBtn.textContent = tr("hud_reload_btn", "一键刷新");
+    recenterBtn.textContent = tr("hud_recenter", "回正");
+    lockBtn.textContent = tr("hud_relock", "重锁");
+    clearBtn.textContent = tr("hud_clear", "清迹");
+    batchBtn.textContent = tr("hud_batch", "批量");
+    const bTitle = popover.querySelector(".sp-batch-title");
+    if (bTitle) bTitle.textContent = tr("batch_title", "区域一键批量标注");
+    batchAllBtn.textContent = tr("batch_all", "全选");
+    batchNoneBtn.textContent = tr("batch_none", "清空");
+    updateBatchActionButtons();
+  }
+
   function updateHudUi() {
     const effectiveState = wsConnected ? lastState : "disconnected";
-    const nextLabel = STATE_LABEL[effectiveState] || effectiveState;
+    const nextLabel = getStateLabel(effectiveState);
     if (statusEl.textContent !== nextLabel) statusEl.textContent = nextLabel;
     if (dotEl.dataset.state !== effectiveState) dotEl.dataset.state = effectiveState;
 
-    const nextFollowText = autoFollow ? "跟随: 开" : "跟随: 停";
+    const nextFollowText = autoFollow ? tr("hud_follow_on", "跟随: 开") : tr("hud_follow_off", "跟随: 停");
     if (followBtn.textContent !== nextFollowText) followBtn.textContent = nextFollowText;
     if (followBtn.classList.contains("active") !== autoFollow) {
       followBtn.classList.toggle("active", autoFollow);
@@ -529,6 +562,10 @@
           window.dispatchEvent(new CustomEvent("sp-nav:assets-updated", { detail: data }));
         } else if (data && data.type === "auto_mark") {
           window.dispatchEvent(new CustomEvent("sp-nav:auto-mark", { detail: data }));
+        } else if (data && data.type === "language_sync") {
+          if (globalThis.__SP_NAV_I18N__ && data.language) {
+            globalThis.__SP_NAV_I18N__.setLang(data.language);
+          }
         }
       } catch (_) {}
     });
@@ -548,8 +585,14 @@
     });
   }
 
+  window.addEventListener("sp-nav:lang-changed", () => {
+    refreshHudStaticLabels();
+    updateHudUi();
+  });
+
   postToPage({ type: "ping" });
   setTimeout(() => postToPage({ type: "ping" }), 800);
+  refreshHudStaticLabels();
   updateHudUi();
   connectWs();
 })();

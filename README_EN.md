@@ -1,6 +1,6 @@
 # Silver Palace Navigator (PC Secondary Monitor + Wireless Phone Companion)
 
-[简体中文](README.md) | **English**
+[简体中文](README.md) | **English** | [日本語](README_JA.md)
 
 ![Showcase Overview](docs/showcase.png)
 

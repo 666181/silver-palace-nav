@@ -22,19 +22,23 @@
 </head>
 <body>
   <div class="pair-card">
-    <h2>📱 手机无线副屏配对</h2>
-    <p>请输入电脑端导航软件显示的 <strong>6 位配对码</strong>，或直接重新扫描电脑窗口内的二维码</p>
-    <input id="pair-code-input" class="pair-input" type="text" inputmode="text" autocomplete="off" placeholder="6位数字" maxlength="32" />
-    <button id="pair-submit-btn" class="pair-btn" type="button">确认配对</button>
+    <h2 data-i18n="pair_title">📱 手机无线副屏配对</h2>
+    <p data-i18n-html="pair_desc">请输入电脑端导航软件显示的 <strong>6 位配对码</strong>，或直接重新扫描电脑窗口内的二维码</p>
+    <input id="pair-code-input" class="pair-input" type="text" inputmode="text" autocomplete="off" data-i18n-placeholder="pair_placeholder" placeholder="6位数字" maxlength="32" />
+    <button id="pair-submit-btn" class="pair-btn" type="button" data-i18n="pair_submit">确认配对</button>
     <div id="pair-err" class="pair-err"></div>
   </div>
+  <script src="/static/i18n.js"></script>
   <script>
+    const i18n = globalThis.__SP_NAV_I18N__;
+    const t = (k, v) => (i18n ? i18n.t(k, v) : k);
+    if (i18n) { i18n.applyDom(document); document.title = t("pair_title"); }
     const inp = document.getElementById("pair-code-input");
     const err = document.getElementById("pair-err");
     const btn = document.getElementById("pair-submit-btn");
     async function submit() {
       const code = (inp.value || "").trim();
-      if (!code) { err.textContent = "请输入 6 位配对码"; return; }
+      if (!code) { err.textContent = t("pair_err_empty"); return; }
       err.textContent = "";
       btn.disabled = true;
       try {
@@ -45,9 +49,9 @@
         });
         const j = await r.json().catch(() => ({}));
         if (r.ok && j.ok) window.location.replace("/gucia/");
-        else err.textContent = j.error || "配对失败，请核对配对码";
+        else err.textContent = j.error || t("pair_err_fail");
       } catch (_e) {
-        err.textContent = "无法连接电脑服务，请确认与电脑在同一 Wi-Fi";
+        err.textContent = t("pair_err_net");
       } finally {
         btn.disabled = false;
       }
