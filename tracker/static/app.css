@@ -739,3 +739,14 @@ select.select-pill:hover {
   gap: 6px;
   flex-shrink: 0;
 }
+
+.v15-note {margin:7px 0 0;font-size:11px;color:var(--muted,#aeb6c7);line-height:1.4}
+.v15-performance {display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0;font-size:11px}
+#v15-history {font-size:11px;max-width:100%;margin:4px 0}
+#v15-history summary {cursor:pointer;color:#e7c779}
+#v15-history-list {max-height:112px;overflow:auto;padding:5px 0}
+.v15-history-row {display:flex;justify-content:space-between;gap:7px;padding:3px 0;border-bottom:1px solid #444}
+.v15-history-row span:last-child {flex-shrink:0;color:#aeb6c7}
+
+/* Allow expanded history on any window size without clipping controls. */
+html,body{overflow:auto}.shell{min-height:100%;height:auto}

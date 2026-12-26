@@ -13,6 +13,11 @@
   let ipsPopulated = false;
   let langSyncedFromServer = false;
   let toastTimer = null;
+  let controlLastData=0;
+  let controlConnected=false;
+  let controlRetry=0;
+  let lastHistorySig="";
+  let perfChanging=false;
 
   function populateLangSelector() {
     const sel = $("sel-lang");
@@ -114,6 +119,10 @@
         if ($("sel-lang")) $("sel-lang").value = i18n.getPref();
       }
     }
+    const perf=$("sel-performance");
+    if(perf && !perfChanging && ["eco","balanced","smooth"].includes(st.performance_mode)) perf.value=st.performance_mode;
+    if($("v15-rate")) $("v15-rate").textContent=Number.isFinite(st.track_hz)?String(st.track_hz)+" Hz":"";
+    if($("v15-backup-status")) $("v15-backup-status").textContent=st.backup_warning?t("v15_backup_warn"):(st.recovered_backup?t("v15_recovered"):"");
     const pose = st.pose || {};
     const pState = pose.state || "idle";
     $("st-dot").className = "dot " + pState;
@@ -143,6 +152,19 @@
     // Auto-mark status
     const am = st.auto_mark || { enabled: true, ready: true, count: 0, can_undo: false, last_event: null, pending_confirm: null };
     lastAutoMark = am;
+    const historyList=$("v15-history-list");
+    const history=Array.isArray(am.history)?am.history.slice(0,25):[];
+    const sig=JSON.stringify(history)+"|"+(i18n?i18n.getLang():"zh-CN");
+    if(historyList && sig!==lastHistorySig) {
+      lastHistorySig=sig; historyList.replaceChildren();
+      if(!history.length) historyList.textContent=t("v15_history_empty");
+      for(const ev of history) {
+        const row=document.createElement("div");row.className="v15-history-row";
+        const name=document.createElement("span");name.textContent=String(ev.name||ev.marker_id||"");
+        const when=document.createElement("span");when.textContent=Number.isFinite(ev.timestamp)?new Date(ev.timestamp*1000).toLocaleTimeString():"";
+        row.append(name,when);historyList.append(row);
+      }
+    }
     if ($("automark-switch")) {
       $("automark-switch").classList.toggle("on", Boolean(am.enabled));
     }
@@ -437,24 +459,61 @@
     );
   };
 
-  // Live 2Hz radar thumbnail refresh
-  setInterval(() => {
-    const img = $("radar-img");
-    if (img) img.src = "/api/frame.jpg?t=" + Date.now();
-  }, 600);
+  // Reuse existing polling; no new permanent process, and no hidden-window image requests.
+  function refreshRadar() {
+    const img=$("radar-img");
+    const mode=lastStateObj && lastStateObj.performance_mode;
+    const delay=mode==="eco"?1200:mode==="smooth"?450:600;
+    if(img && !document.hidden && controlConnected) img.src="/api/frame.jpg?t="+Date.now();
+    setTimeout(refreshRadar,delay);
+  }
+  refreshRadar();
+  $("sel-performance").onchange=async ()=>{
+    perfChanging=true;
+    try {
+      const r=await postJson("/api/ui/performance",{mode:$("sel-performance").value});
+      $("v15-rate").textContent=r.track_hz+" Hz";
+    } catch(e) {
+      showToast(e.message);
+      if(lastStateObj && lastStateObj.performance_mode) $("sel-performance").value=lastStateObj.performance_mode;
+    } finally {perfChanging=false;}
+  };
+  $("btn-v15-diagnostics").onclick=()=>{
+    const connected=controlConnected && Date.now()-controlLastData<=3500;
+    openModal(t("v15_diag"),"",[{label:"OK",cls:"btn-gold"}]);
+    const body=$("modal-body");
+    const st=lastStateObj||{};
+    for(const line of [
+      t("v15_diag_conn")+t(connected?"v15_connected":"v15_disconnected"),
+      t("v15_diag_lock"),t("v15_diag_lan"),t("v15_diag_map"),String(st.sync_status||"")
+    ]) {
+      if(!line) continue;
+      const p=document.createElement("p");p.textContent=line;body.appendChild(p);
+    }
+  };
+  function renderControlStale() {
+    if(controlConnected && Date.now()-controlLastData<=3500) return;
+    $("st-dot").className="dot lost";
+    $("st-text").textContent=t("v15_disconnected");
+  }
+  setInterval(renderControlStale,1200);
 
   // Control WebSocket (live state + clean window-close lifecycle)
   function connectControl() {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(proto + "//" + window.location.host + "/ws/control");
+    ws.onopen=()=>{controlRetry=0;controlConnected=true;};
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        if (msg && msg.type === "control_state") applyState(msg);
+        if (msg && msg.type === "control_state") {
+          controlLastData=Date.now();controlConnected=true;applyState(msg);
+        }
       } catch (_e) {}
     };
     ws.onclose = () => {
-      setTimeout(connectControl, 800);
+      controlConnected=false;renderControlStale();
+      setTimeout(connectControl,Math.min(8000,800*Math.pow(2,Math.min(controlRetry++,4))));
     };
   }
 
