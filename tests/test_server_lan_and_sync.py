@@ -318,3 +318,19 @@ async def test_modern_app_ui_endpoints_are_strictly_loopback_only(tmp_path: Path
         async with client.ws_connect("/ws/control", headers=lb) as ws:
             st = await ws.receive_json()
             assert st["type"] == "control_state"
+
+
+@pytest.mark.asyncio
+async def test_gucia_invalid_first_load_explains_marker_error_instead_of_spinning(tmp_path):
+    sm = NavStateMachine(AppConfig(), DummyBig(), DummyMini())
+    def fetch(url, etag):
+        if url.endswith("/"):
+            return FetchResponse(200, b'<html><body>loading map</body></html>')
+        return FetchResponse(200, b"<html>invalid data</html>")
+    mgr=MobileAssetManager(tmp_path, fetcher=fetch)
+    app=create_app(sm, asset_manager=mgr, loopback_checker=lambda _: True)
+    async with TestClient(TestServer(app)) as client:
+        r=await client.get('/gucia/')
+        assert r.status == 503
+        text=await r.text()
+        assert "data.js" in text and "检查更新" in text

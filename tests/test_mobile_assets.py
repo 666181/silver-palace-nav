@@ -186,3 +186,149 @@ def test_gucia_data_js_proxy_rejects_corrupt_html_captive_portal(tmp_path: Path)
     assert res_path is not None
     assert "BC0901" in (gucia / "data.js").read_text(encoding="utf-8")
     assert "BC0901" in (cache / "data.js").read_text(encoding="utf-8")
+
+
+# Synthetic marker data in the format used by the upstream site's new data.js.
+# It deliberately includes out-of-order rows and different column permutations.
+COMPACT_DATA_JS = """const markersData = ((tables) => {
+  const points = [];
+  for (const [fields, columns, records] of tables) {
+    for (const row of records) {
+      const point = {};
+      for (let i = 0; i < fields.length; i++) point[fields[i]] = row[columns[i]];
+      points[row[0]] = point;
+    }
+  }
+  return points;
+})([[["id","categoryId","itemId","name","pos"],[3,2,5,1,4],[[2,"Chest","chest","T003",[50,60],"chest_white"],[0,"Chest","chest","T001",[10,20],"chest_white"]]],
+[["id","categoryId","itemId","pos","indoor"],[1,2,3,4,5],[[1,"T002","chest","chest_white",[30,40],true]]],
+[["id","categoryId","itemId","pos","provisional"],[1,2,3,4,5],[[3,"T004","chest","chest_white",[70,80],true]]]]);
+"""
+
+
+def test_compact_format_marker_ids_and_chests():
+    from tracker.mobile_assets import parse_surface_chests_from_data_js
+    assert parse_marker_ids_from_data_js(COMPACT_DATA_JS) == (
+        {"T001", "T002", "T003", "T004"}, {"T001", "T003"}
+    )
+    chests = parse_surface_chests_from_data_js(COMPACT_DATA_JS)
+    assert [c.id for c in chests] == ["T001", "T003"]
+    assert [(c.x, c.y) for c in chests] == [(20.0, 4086.0), (60.0, 4046.0)]
+
+
+def test_compact_format_first_run_sync_and_proxy(tmp_path: Path):
+    payload = COMPACT_DATA_JS.encode("utf-8")
+    def fetch(url, etag):
+        return FetchResponse(status=200, body=payload, etag='"compact"')
+    mgr = MobileAssetManager(tmp_path, fetcher=fetch)
+    result = mgr.sync_upstream(only_names=["data.js"])
+    assert result.warning is None
+    assert result.all_marker_ids == {"T001", "T002", "T003", "T004"}
+    assert mgr.get_asset_path("data.js").read_bytes() == payload
+    assert mgr.get_or_fetch_gucia_file("data.js").read_bytes() == payload
+    other = MobileAssetManager(tmp_path / "fresh", fetcher=fetch)
+    assert other.get_or_fetch_gucia_file("data.js").read_bytes() == payload
+    assert other.get_marker_sets()[1] == {"T001", "T003"}
+
+
+def test_compact_format_invalid_schema_rejected_without_overwriting(tmp_path: Path):
+    invalid = COMPACT_DATA_JS.replace("[3,2,5,1,4]", "[99,2,5,1,4]")
+    assert parse_marker_ids_from_data_js(invalid) == (set(), set())
+    duplicate = COMPACT_DATA_JS.replace('[0,"Chest"', '[2,"Chest"')
+    assert parse_marker_ids_from_data_js(duplicate) == (set(), set())
+    executable = COMPACT_DATA_JS.replace("return points;", "throw new Error('unexpected'); return points;")
+    assert parse_marker_ids_from_data_js(executable) == (set(), set())
+    mgr = MobileAssetManager(tmp_path, fetcher=lambda url, etag: FetchResponse(200, invalid.encode()))
+    cache_file = mgr.get_asset_path("data.js")
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text(SAMPLE_DATA_JS_V1, encoding="utf-8")
+    assert mgr.sync_upstream(only_names=["data.js"]).warning
+    assert cache_file.read_text(encoding="utf-8") == SAMPLE_DATA_JS_V1
+
+
+def test_compact_format_rejects_truncated_wrong_types_holes_duplicate_ids():
+    cases = [
+        COMPACT_DATA_JS[:COMPACT_DATA_JS.rfind("]")],
+        COMPACT_DATA_JS.replace('[3,2,5,1,4]', '[3,2,5,1,1]'),
+        COMPACT_DATA_JS.replace('[3,2,5,1,4]', '[3,2,5,1,true]'),
+        COMPACT_DATA_JS.replace('[0,"Chest"', '[999999999999,"Chest"'),
+        COMPACT_DATA_JS.replace('"T003"', '"T001"'),
+        COMPACT_DATA_JS.replace('["id","categoryId","itemId","name","pos"]', '["id","categoryId","itemId","name","name"]'),
+        COMPACT_DATA_JS.replace('[50,60],"chest_white"', '[50,60]'),
+        COMPACT_DATA_JS.replace('[0,"Chest"', '[-1,"Chest"'),
+        '<html>Cloudflare access denied</html>',
+        '',
+    ]
+    for bad in cases:
+        assert parse_marker_ids_from_data_js(bad) == (set(), set())
+
+
+def test_cold_cache_network_failure_recovers_without_reinstalling(tmp_path: Path):
+    online = False
+    def fetch(url, etag):
+        if not online:
+            raise URLError("unreachable")
+        return FetchResponse(200, COMPACT_DATA_JS.encode(), '"new"')
+    mgr = MobileAssetManager(tmp_path, fetcher=fetch)
+    assert mgr.get_or_fetch_gucia_file("data.js") is None
+    assert not mgr.get_asset_path("data.js").exists()
+    online = True
+    assert mgr.get_or_fetch_gucia_file("data.js") is not None
+    assert mgr.get_marker_sets()[0] == {"T001", "T002", "T003", "T004"}
+
+
+def test_corrupted_gucia_cache_repaired_from_valid_mobile_cache_while_offline(tmp_path):
+    def offline(url, etag):
+        raise URLError("unreachable")
+    mgr = MobileAssetManager(tmp_path, fetcher=offline)
+    good = mgr.get_asset_path("data.js")
+    good.parent.mkdir(parents=True)
+    good.write_text(SAMPLE_DATA_JS_V1, encoding="utf-8")
+    bad = mgr.gucia_dir / "data.js"
+    bad.parent.mkdir(parents=True)
+    bad.write_text("const markersData = [", encoding="utf-8")
+    assert mgr.get_or_fetch_gucia_file("data.js").read_text(encoding="utf-8") == SAMPLE_DATA_JS_V1
+    assert mgr.get_marker_sets()[1] == {"BC0901"}
+
+
+def test_corrupted_mobile_cache_retries_without_stale_etag(tmp_path):
+    seen = []
+    def fetch(url, etag):
+        if url.endswith("/data.js"):
+            seen.append(etag)
+            return FetchResponse(200, COMPACT_DATA_JS.encode(), '"new"')
+        return FetchResponse(200, b"resource")
+    mgr=MobileAssetManager(tmp_path, fetcher=fetch)
+    mgr.sync_upstream(only_names=["data.js"])
+    mgr.get_asset_path("data.js").write_text("const markersData = [", encoding="utf-8")
+    (mgr.gucia_dir / "data.js").write_text("const markersData = [", encoding="utf-8")
+    result=mgr.ensure_local_cache()
+    assert seen == [None, None]
+    assert result.all_marker_ids == {"T001", "T002", "T003", "T004"}
+    assert mgr.get_asset_path("data.js").read_text(encoding="utf-8") == COMPACT_DATA_JS
+
+
+def test_valid_gucia_copy_recovers_marker_index_when_mobile_cache_is_corrupt(tmp_path):
+    def offline(url, etag):
+        raise URLError("unreachable")
+    mgr=MobileAssetManager(tmp_path, fetcher=offline)
+    path=mgr.get_asset_path("data.js")
+    path.parent.mkdir(parents=True)
+    path.write_text("broken", encoding="utf-8")
+    good=mgr.gucia_dir/"data.js"
+    good.parent.mkdir(parents=True)
+    good.write_text(COMPACT_DATA_JS, encoding="utf-8")
+    assert mgr.get_or_fetch_gucia_file("data.js") == good
+    assert mgr.get_marker_sets()[1] == {"T001", "T003"}
+    assert path.read_text(encoding="utf-8") == COMPACT_DATA_JS
+
+
+def test_compact_format_rejects_missing_or_nonfinite_coordinate():
+    for bad in (
+        COMPACT_DATA_JS.replace("[50,60]", "[50,NaN]"),
+        COMPACT_DATA_JS.replace("[50,60]", "[50,1e999]"),
+        COMPACT_DATA_JS.replace("[50,60]", "[50]"),
+        COMPACT_DATA_JS.replace("[50,60]", "[50,true]"),
+        COMPACT_DATA_JS.replace('"pos"],[3,2,5,1,4]', '"unexpected"],[3,2,5,1,4]'),
+    ):
+        assert parse_marker_ids_from_data_js(bad) == (set(), set())
