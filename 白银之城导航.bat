@@ -11,14 +11,15 @@ if errorlevel 1 goto venv_fail
 goto install_deps
 
 :check_deps
-".venv\Scripts\python.exe" -c "import cv2, aiohttp, segno, PIL" >nul 2>&1
+".venv\Scripts\python.exe" -c "import cv2, numpy, mss, aiohttp, segno, PIL, tkinter" >nul 2>&1
 if errorlevel 1 goto install_deps
 goto launch_app
 
 :install_deps
-echo [Silver Palace Nav] Installing required packages (one-time setup)...
-".venv\Scripts\python.exe" -m pip install --upgrade pip
-".venv\Scripts\pip.exe" install -r requirements.txt
+echo [Silver Palace Nav] Required packages are missing.
+choice /C YN /M "Install or repair the required packages from PyPI now?"
+if errorlevel 2 exit /b 1
+".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto pip_fail
 goto launch_app
 
