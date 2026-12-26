@@ -188,6 +188,21 @@ test("page_hook batch protocol handles live globals and graceful missing-global 
     return { ctx, posted, send };
   }
 
+  const nearby = bootHook({progressMarkers:()=>[
+    {id:"near",categoryId:"chest",pos:[101,104],name:"near"},
+    {id:"done",categoryId:"chest",pos:[100,101],collected:true},
+    {id:"room",categoryId:"chest",pos:[100,101],indoor:true}
+  ]});
+  nearby.send({type:"pose",pose:{state:"tracking",lat:100,lng:100,confidence:.9}});
+  nearby.send({type:"nearby_request",filter:"all"});
+  assert.equal(nearby.posted.at(-1).type,"nearby_result");
+  assert.equal(nearby.posted.at(-1).results.length,1);
+  assert.equal(nearby.posted.at(-1).results[0].id,"near");
+  nearby.send({type:"pose_stale"});
+  nearby.send({type:"nearby_request",filter:"all"});
+  assert.equal(nearby.posted.at(-1).ready,false);
+  assert.equal(nearby.posted.at(-1).results.length,0);
+
   // Case 1: missing Gucia Library globals -> graceful ok:false without throwing.
   const missing = bootHook();
   missing.send({ type: "batch_catalog_request" });

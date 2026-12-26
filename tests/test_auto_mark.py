@@ -91,10 +91,12 @@ def test_auto_mark_lag_compensation_cooldown_and_undo() -> None:
     assert am.process_tick(12.5, "tracking", 1218.0, 2000.0, 0.85, loot, 1080, chests, collected) is None
     assert am.process_tick(13.0, "tracking", 1220.0, 2000.0, 0.85, loot, 1080, chests, collected) is None
 
+    assert am.get_status()["history"][0]["marker_id"] == "c1"
     # Undo pops c1 cleanly
     undone = am.pop_undo()
     assert undone is not None and undone.marker_id == "c1"
     assert am.get_status()["can_undo"] is False
+    assert am.get_status()["history"] == []
 
 
 def test_conservative_confirm_when_lost_or_ambiguous() -> None:
