@@ -3,6 +3,7 @@
 ## v1.5.1 fix (2026-12-26)
 - Support Gucia’s new packed marker format as well as the legacy format, fixing a map-loading failure on fresh installations. Parse literal JSON without executing the decoder; no additional runtime dependencies.
 - Back up progress, manually download the new release, restart, and check for map updates in the console. Do not delete existing progress or cache.
+- Repair damaged marker caches using a valid local copy. If no valid markers are available, show an actionable error instead of an endless loading screen.
 
 ## What's new in v1.5.0
 - Nearby uncollected surface markers by category, with straight-line map-pixel distance (not a route). No suggestion when tracking is stale or indoors.
