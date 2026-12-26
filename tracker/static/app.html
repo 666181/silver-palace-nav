@@ -21,7 +21,7 @@
         <div>
           <div class="brand-title-row">
             <span class="brand-title" data-i18n="brand_title">白银之城 · 副屏导航</span>
-            <span class="ver-pill">v1.4</span>
+            <span class="ver-pill">v1.5.0</span>
           </div>
           <div class="status-line">
             <span id="st-dot" class="dot"></span>
@@ -140,6 +140,8 @@
             <button id="btn-open-dir" class="btn" type="button" data-i18n="btn_open_dir">打开数据目录</button>
             <button id="btn-clear" class="btn btn-danger" type="button" data-i18n="btn_clear">清空全部进度</button>
           </div>
+          <p class="v15-note" data-i18n="v15_backup">自动保留最近 10 份进度备份（data/progress-backups），可直接导入恢复。</p>
+          <div id="v15-backup-status" role="status" class="v15-note"></div>
         </div>
 
         <!-- Live Minimap Radar Card -->
@@ -178,6 +180,12 @@
                   <button id="btn-automark-no" class="btn btn-sm" type="button" data-i18n="btn_confirm_no">忽略</button>
                 </div>
               </div>
+              <label class="v15-performance"><span data-i18n="v15_performance">性能模式</span>
+                <select id="sel-performance" class="select-pill"><option value="eco" data-i18n="v15_eco">省资源</option><option value="balanced" data-i18n="v15_balanced">均衡</option><option value="smooth" data-i18n="v15_smooth">流畅</option></select>
+                <span id="v15-rate" class="pair-label"></span>
+              </label>
+              <details id="v15-history"><summary data-i18n="v15_history">本次自动标点历史</summary><div id="v15-history-list"></div></details>
+              <button id="btn-v15-diagnostics" class="btn btn-sm" type="button" data-i18n="v15_selftest">故障自检</button>
               <div class="mini-guide" data-i18n-html="mini_guide">进入游戏按一次 <b>M</b> 打开大地图锁点，关闭大地图即可跟跑。若雷达圆框偏移请点右上「框选小地图」。</div>
             </div>
           </div>
