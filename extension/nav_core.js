@@ -112,7 +112,47 @@
     }
   }
 
+  function nearestUncollected(markers, pose, filter = "all") {
+    if (!Array.isArray(markers) || !pose || pose.state !== "tracking" ||
+        !Number.isFinite(pose.lat) || !Number.isFinite(pose.lng) ||
+        !Number.isFinite(pose.confidence) || pose.confidence < 0.42) return [];
+    const seen = new Set();
+    const results = [];
+    for (const m of markers) {
+      if (!m || typeof m.id !== "string" || !m.id || seen.has(m.id) ||
+          m.collected || m.indoor || m.provisional || !["chest","explore"].includes(m.categoryId) ||
+          (filter !== "all" && m.categoryId !== filter) || !Array.isArray(m.pos)) continue;
+      const [lat,lng] = m.pos;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      seen.add(m.id);
+      const dy = lat-pose.lat, dx = lng-pose.lng;
+      results.push({id:m.id, name:String(m.name || m.title || m.itemId || m.id),
+        region:String(m.region || ""), category:m.categoryId, lat,lng,
+        distance:Math.hypot(dx,dy), bearing:(Math.atan2(dx,dy)*180/Math.PI+360)%360});
+    }
+    results.sort((a,b)=>a.distance-b.distance || a.id.localeCompare(b.id));
+    return results.slice(0,5);
+  }
+
+  function normalizeHudPrefs(raw) {
+    raw = raw && typeof raw === "object" ? raw : {};
+    const clamp = (n,low,high)=>Math.min(high,Math.max(low,n));
+    const x = Number.isFinite(raw.x) ? clamp(raw.x,0,1) : null;
+    const y = Number.isFinite(raw.y) ? clamp(raw.y,0,1) : null;
+    return {x,y:x===null||y===null?null:y,
+      size:["small","normal","large"].includes(raw.size)?raw.size:"normal",
+      opacity:Number.isFinite(raw.opacity)?clamp(raw.opacity,.65,1):1};
+  }
+
+  function hudPosition(x,y,w,h,hw,hh) {
+    return {left:Math.round(8+Math.max(0,w-hw-16)*Math.min(1,Math.max(0,x))),
+      top:Math.round(8+Math.max(0,h-hh-16)*Math.min(1,Math.max(0,y)))};
+  }
+
   const exported = {
+    nearestUncollected,
+    normalizeHudPrefs,
+    hudPosition,
     NavController,
     nextReconnectDelayMs,
     computeHudPlacement,

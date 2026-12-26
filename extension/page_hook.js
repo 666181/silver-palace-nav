@@ -14,6 +14,7 @@
   let hookedLeaflet = false;
   let lastTrailSignature = "";
   let lastUndoRecord = null;
+  let nearbyRing = null;
 
   const controller = new core.NavController({
     panTo(lat, lng) {
@@ -276,6 +277,34 @@
     } else if (msg.type === "pose") {
       controller.applyPose(msg.pose);
       renderPose(msg.pose);
+    } else if (msg.type === "pose_stale") {
+      if (controller.lastPose) {
+        controller.applyPose({...controller.lastPose, state:"lost"});
+        renderPose(controller.lastPose);
+      }
+    } else if (msg.type === "nearby_request") {
+      const filter = ["chest","explore"].includes(msg.filter) ? msg.filter : "all";
+      const sewerOpen = typeof document !== "undefined" && Boolean(document.querySelector(".bp-world.shown"));
+      const pose = controller.lastPose;
+      const results = sewerOpen ? [] : core.nearestUncollected(getSiteMarkers(), pose, filter);
+      postToBridge({type:"nearby_result",results,ready:!sewerOpen && Boolean(pose && pose.state==="tracking" && pose.confidence>=.42)});
+    } else if (msg.type === "nearby_focus") {
+      const sewerOpen = typeof document !== "undefined" && Boolean(document.querySelector(".bp-world.shown"));
+      const markers = getSiteMarkers();
+      const m = Array.isArray(markers) && markers.find(p=>p && p.id===msg.id && !p.indoor && !p.provisional && !p.collected && ["chest","explore"].includes(p.categoryId));
+      if (sewerOpen || !mapInstance || !m || !Array.isArray(m.pos) || !m.pos.every(Number.isFinite)) return;
+      controller.setAutoFollow(false);
+      postToBridge({type:"follow_changed",autoFollow:false});
+      try {
+        mapInstance.panTo(m.pos,{animate:true,duration:.25});
+        if (nearbyRing) mapInstance.removeLayer(nearbyRing);
+        if (leafletRef && typeof leafletRef.circleMarker==="function") {
+          nearbyRing=leafletRef.circleMarker(m.pos,{radius:14,color:"#f5d36c",weight:3,fill:false,interactive:false}).addTo(mapInstance);
+        }
+      } catch (_) {}
+    } else if (msg.type === "nearby_clear") {
+      if (nearbyRing && mapInstance) { try { mapInstance.removeLayer(nearbyRing); } catch (_) {} }
+      nearbyRing=null;
     } else if (msg.type === "set_follow") {
       controller.setAutoFollow(msg.autoFollow);
       postToBridge({ type: "follow_changed", autoFollow: controller.autoFollow });

@@ -28,6 +28,7 @@
       tracking: ["hud_tracking", "已锁定 · 跟随中"],
       lost: ["hud_lost", "已暂停（室内或遮挡）"],
       paused: ["hud_paused", "已手动暂停"],
+      stale: ["v15_stale", "定位数据中断 · 最后位置"],
     };
     const e = map[st];
     return e ? tr(e[0], e[1]) : st;
@@ -41,6 +42,15 @@
   let autoFollow = true;
   let lastState = "disconnected";
   let userDraggedHud = false;
+  let lastPoseReceived = 0;
+  let staleSent = false;
+  let nearbyOpen = false;
+  let settingsOpen = false;
+  let nearLastRequest = 0;
+  const HUD_PREF_KEY = "sp_nav_hud_prefs_v15";
+  let hudPrefs;
+  try { hudPrefs=core.normalizeHudPrefs(JSON.parse(window.localStorage.getItem(HUD_PREF_KEY)||"{}")); }
+  catch (_) { hudPrefs=core.normalizeHudPrefs({}); }
 
   // Batch region-mark popover state
   let batchOpen = false;
@@ -85,6 +95,9 @@
     '  <button type="button" id="sp-nav-clear" title="清空近期轨迹">清迹</button>',
     '  <button type="button" id="sp-nav-batch" title="按区域与类型一键标为已清/未清">批量</button>',
     "</div>",
+    '<div class="sp-nav-tools"><button type="button" id="sp-nav-near">附近未清</button><button type="button" id="sp-nav-settings">小窗设置</button></div>',
+    '<div class="sp-nav-extra" id="sp-nav-near-panel" hidden><label><span id="sp-near-label">类型</span> <select id="sp-near-filter"><option value="all">全部</option><option value="chest">宝箱</option><option value="explore">探索</option></select></label><div id="sp-near-results" aria-live="polite"></div></div>',
+    '<div class="sp-nav-extra" id="sp-nav-settings-panel" hidden><label><span id="sp-size-label">大小</span> <select id="sp-size"><option value="small">小</option><option value="normal">中</option><option value="large">大</option></select></label><label><span id="sp-opacity-label">透明度</span> <input type="range" min="65" max="100" step="5" id="sp-opacity"></label><button type="button" id="sp-reset-position">重置位置</button></div>',
   ].join("");
   document.documentElement.appendChild(hud);
 
@@ -121,6 +134,89 @@
   const clearBtn = hud.querySelector("#sp-nav-clear");
   const batchBtn = hud.querySelector("#sp-nav-batch");
   const dragHandle = hud.querySelector("#sp-nav-drag");
+  const nearPanel=hud.querySelector("#sp-nav-near-panel"), nearFilter=hud.querySelector("#sp-near-filter");
+  const nearResults=hud.querySelector("#sp-near-results"), settingsPanel=hud.querySelector("#sp-nav-settings-panel");
+  const nearBtn=hud.querySelector("#sp-nav-near"), settingsBtn=hud.querySelector("#sp-nav-settings");
+  const sizeSelect=hud.querySelector("#sp-size"), opacityInput=hud.querySelector("#sp-opacity");
+
+  function saveHudPrefs() {
+    try { window.localStorage.setItem(HUD_PREF_KEY,JSON.stringify(hudPrefs)); } catch (_) {}
+  }
+  function applyHudPrefs() {
+    hud.dataset.size=hudPrefs.size;
+    hud.style.opacity=String(hudPrefs.opacity);
+    sizeSelect.value=hudPrefs.size;
+    opacityInput.value=String(Math.round(hudPrefs.opacity*100));
+    requestAnimationFrame(() => restoreHudPosition());
+  }
+  function restoreHudPosition() {
+    if (hudPrefs.x===null || hudPrefs.y===null) return;
+    const rect=hud.getBoundingClientRect();
+    const pos=core.hudPosition(hudPrefs.x,hudPrefs.y,window.innerWidth,window.innerHeight,rect.width,rect.height);
+    userDraggedHud=true;
+    hud.style.right="auto";hud.style.bottom="auto";
+    hud.style.left=pos.left+"px";hud.style.top=pos.top+"px";
+  }
+  function rememberPosition() {
+    const rect=hud.getBoundingClientRect();
+    hudPrefs=core.normalizeHudPrefs({...hudPrefs,
+      x:(rect.left-8)/Math.max(1,window.innerWidth-rect.width-16),
+      y:(rect.top-8)/Math.max(1,window.innerHeight-rect.height-16)});
+    saveHudPrefs();
+  }
+  function requestNearby(force=false) {
+    if (!nearbyOpen) return;
+    if (!force && Date.now()-nearLastRequest<1000) return;
+    nearLastRequest=Date.now();
+    postToPage({type:"nearby_request",filter:nearFilter.value});
+  }
+  function closeNearby() {
+    nearbyOpen=false;nearPanel.hidden=true;nearBtn.classList.remove("active");
+    postToPage({type:"nearby_clear"});
+  }
+  function closeSettings() { settingsOpen=false;settingsPanel.hidden=true;settingsBtn.classList.remove("active"); }
+  nearBtn.addEventListener("click",()=>{
+    if (nearbyOpen) closeNearby();
+    else { closeSettings(); closeBatchPopover(); nearbyOpen=true;nearPanel.hidden=false;nearBtn.classList.add("active");requestNearby(true); }
+    requestAnimationFrame(restoreHudPosition);
+  });
+  settingsBtn.addEventListener("click",()=>{
+    if (settingsOpen) closeSettings();
+    else { closeNearby();closeBatchPopover(); settingsOpen=true;settingsPanel.hidden=false;settingsBtn.classList.add("active"); }
+    requestAnimationFrame(restoreHudPosition);
+  });
+  nearFilter.addEventListener("change",()=>requestNearby(true));
+  sizeSelect.addEventListener("change",()=>{ hudPrefs=core.normalizeHudPrefs({...hudPrefs,size:sizeSelect.value});applyHudPrefs();saveHudPrefs();});
+  opacityInput.addEventListener("input",()=>{hudPrefs=core.normalizeHudPrefs({...hudPrefs,opacity:Number(opacityInput.value)/100});applyHudPrefs();saveHudPrefs();});
+  hud.querySelector("#sp-reset-position").addEventListener("click",()=>{
+    hudPrefs={...hudPrefs,x:null,y:null};userDraggedHud=false;
+    for(const k of ["left","top","right","bottom"]) hud.style[k]="";
+    saveHudPrefs();updateHudUi();
+  });
+  function renderNearby(msg) {
+    if (!nearbyOpen) return;
+    const hits=Array.isArray(msg.results)?msg.results.slice(0,5):[];
+    nearResults.replaceChildren();
+    if (!msg.ready || !hits.length) {
+      nearResults.textContent=msg.ready?tr("v15_near_empty","没有未收集的地表点位"):tr("v15_near_lock","请在地表先锁定位置");
+      return;
+    }
+    for(const h of hits) {
+      if(!h || typeof h.id!=="string" || !Number.isFinite(h.distance) || !Number.isFinite(h.bearing)) continue;
+      const row=document.createElement("button");
+      row.type="button";row.className="sp-near-row";
+      const arrow=document.createElement("span");
+      arrow.className="sp-near-arrow";arrow.textContent="↑";arrow.style.transform="rotate("+h.bearing+"deg)";
+      const name=document.createElement("span");name.textContent=String(h.name||h.id);
+      const distance=document.createElement("span");distance.className="sp-near-distance";distance.textContent=Math.round(h.distance)+" px";
+      row.append(arrow,name,distance);
+      row.title=tr("v15_near_hint","地图直线距离（像素），点击定位，不是道路距离");
+      row.onclick=()=>postToPage({type:"nearby_focus",id:h.id});
+      nearResults.appendChild(row);
+    }
+    requestAnimationFrame(restoreHudPosition);
+  }
+  applyHudPrefs();
 
   const batchCloseBtn = popover.querySelector("#sp-batch-close");
   const batchRegionSelect = popover.querySelector("#sp-batch-region");
@@ -308,6 +404,7 @@
   }
 
   function openBatchPopover() {
+    closeNearby();closeSettings();
     batchOpen = true;
     batchCatalogError = "";
     popover.classList.remove("hidden");
@@ -422,8 +519,9 @@
   function setCollapsed(next, persist) {
     isCollapsed = Boolean(next);
     hud.classList.toggle("collapsed", isCollapsed);
-    if (isCollapsed && batchOpen) {
-      closeBatchPopover();
+    if (isCollapsed) {
+      if (batchOpen) closeBatchPopover();
+      closeNearby();closeSettings();
     }
     if (persist) {
       try {
@@ -431,6 +529,7 @@
       } catch (_) {}
     }
     requestAnimationFrame(() => {
+      restoreHudPosition();
       clampHudIntoViewport();
       if (batchOpen) positionPopover();
     });
@@ -487,6 +586,7 @@
     if (!dragState || evt.pointerId !== dragState.pointerId) return;
     const wasMoved = dragState.moved;
     dragState = null;
+    if (wasMoved) rememberPosition();
     if (isCollapsed && !wasMoved) {
       setCollapsed(false, true);
     }
@@ -495,7 +595,7 @@
   window.addEventListener("pointercancel", () => {
     dragState = null;
   });
-  window.addEventListener("resize", clampHudIntoViewport);
+  window.addEventListener("resize", () => { restoreHudPosition(); clampHudIntoViewport(); });
 
   let lastSewerOpen = false;
   function syncDrawerDock() {
@@ -517,6 +617,15 @@
     lockBtn.textContent = tr("hud_relock", "重锁");
     clearBtn.textContent = tr("hud_clear", "清迹");
     batchBtn.textContent = tr("hud_batch", "批量");
+    toggleBtn.title=tr("v15_collapse","收起为悬浮球");
+    nearBtn.textContent=tr("v15_near","附近未清");
+    settingsBtn.textContent=tr("v15_hud_settings","小窗设置");
+    hud.querySelector("#sp-near-label").textContent=tr("v15_type","类型");
+    for(const [value,key,fallback] of [["all","v15_all","全部"],["chest","v15_chest","宝箱"],["explore","v15_explore","探索"]]) nearFilter.querySelector('[value="'+value+'"]').textContent=tr(key,fallback);
+    hud.querySelector("#sp-size-label").textContent=tr("v15_size","大小");
+    hud.querySelector("#sp-opacity-label").textContent=tr("v15_opacity","透明度");
+    hud.querySelector("#sp-reset-position").textContent=tr("v15_reset_position","重置位置");
+    for(const [value,key,fb] of [["small","v15_small","小"],["normal","v15_normal","中"],["large","v15_large","大"]]) sizeSelect.querySelector('[value="'+value+'"]').textContent=tr(key,fb);
     const bTitle = popover.querySelector(".sp-batch-title");
     if (bTitle) bTitle.textContent = tr("batch_title", "区域一键批量标注");
     batchAllBtn.textContent = tr("batch_all", "全选");
@@ -525,7 +634,8 @@
   }
 
   function updateHudUi() {
-    const effectiveState = wsConnected ? lastState : "disconnected";
+    const stale=wsConnected && (!lastPoseReceived || Date.now()-lastPoseReceived>3500);
+    const effectiveState=wsConnected ? (stale?"stale":lastState) : "disconnected";
     const nextLabel = getStateLabel(effectiveState);
     if (statusEl.textContent !== nextLabel) statusEl.textContent = nextLabel;
     if (dotEl.dataset.state !== effectiveState) dotEl.dataset.state = effectiveState;
@@ -556,7 +666,12 @@
   }
 
   // Poll sewer drawer state lightly instead of observing global class mutations.
-  setInterval(syncDrawerDock, 600);
+  setInterval(() => {
+    syncDrawerDock();
+    const stale=!wsConnected || !lastPoseReceived || Date.now()-lastPoseReceived>3500;
+    if (stale && !staleSent) {staleSent=true;postToPage({type:"pose_stale"});updateHudUi();}
+    if (nearbyOpen && !document.hidden) requestNearby();
+  },600);
 
   window.addEventListener("message", (evt) => {
     if (evt.source !== window || !evt.data || evt.data.source !== MSG_SOURCE_PAGE) {
@@ -570,6 +685,8 @@
     } else if (msg.type === "follow_changed") {
       autoFollow = Boolean(msg.autoFollow);
       updateHudUi();
+    } else if (msg.type === "nearby_result") {
+      renderNearby(msg);
     } else if (msg.type === "batch_catalog") {
       batchCanUndo = Boolean(msg.canUndo);
       batchUndoSummary = msg.undoSummary || "";
@@ -633,6 +750,7 @@
     }
     ws.addEventListener("open", () => {
       wsConnected = true;
+      lastPoseReceived=0;staleSent=false;
       reconnectAttempt = 0;
       updateHudUi();
       setTimeout(fallbackLocalMapIfStuck, 1200);
@@ -642,6 +760,7 @@
         const data = JSON.parse(evt.data);
         if (data && data.type === "pose") {
           lastState = data.state || "idle";
+          lastPoseReceived=Date.now();staleSent=false;
           postToPage({ type: "pose", pose: data });
           updateHudUi();
         } else if (data && data.type === "progress_sync") {
@@ -662,7 +781,8 @@
         window.location.reload();
         return;
       }
-      wsConnected = false;
+      wsConnected = false;lastPoseReceived=0;
+      postToPage({type:"pose_stale"});
       updateHudUi();
       scheduleReconnect();
     });
