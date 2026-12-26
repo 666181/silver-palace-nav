@@ -760,6 +760,21 @@ def create_app(
                 content_type="text/plain",
                 charset="utf-8",
             )
+        # Verify the critical marker data before emitting a map shell.
+        # A failed fetch or unsupported upstream format must fail visibly
+        # rather than leaving every connected browser on an endless spinner.
+        data_path = await loop.run_in_executor(None, asset_manager.get_or_fetch_gucia_file, "data.js", False)
+        if data_path is None or not data_path.exists():
+            return web.Response(
+                status=503,
+                text=("地图标点 data.js 无法下载或格式暂不兼容，地图尚未就绪。"
+                      "请在电脑控制台点「检查更新」后刷新；若仍失败，请反馈故障自检。"
+                      "已有探索进度不会因此删除。\n"
+                      "Map marker data unavailable; check for map updates and retry."),
+                content_type="text/plain",
+                charset="utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
         raw_html = idx_path.read_text(encoding="utf-8", errors="replace")
         injected = _inject_nav_overlay(raw_html)
         resp = web.Response(
