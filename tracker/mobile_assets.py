@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -133,7 +134,8 @@ def _parse_marker_records(js_text: str) -> list[dict]:
             return []
         if (not fields or any(not isinstance(f, str) for f in fields)
                 or len(set(fields)) != len(fields)
-                or "id" not in fields or len(columns) != len(fields)
+                or not {"id", "categoryId", "itemId", "pos"}.issubset(fields)
+                or len(columns) != len(fields)
                 or any(type(c) is not int for c in columns)
                 or set(columns) != set(range(1, len(fields) + 1))):
             return []
@@ -146,6 +148,14 @@ def _parse_marker_records(js_text: str) -> list[dict]:
             point = {field: row[column] for field, column in zip(fields, columns)}
             mid = point.get("id")
             if not isinstance(mid, str) or not mid or mid in seen_ids:
+                return []
+            pos = point.get("pos")
+            try:
+                valid_pos = (isinstance(pos, list) and len(pos) == 2
+                             and all(type(v) in (int, float) and math.isfinite(v) for v in pos))
+            except OverflowError:
+                valid_pos = False
+            if not valid_pos:
                 return []
             seen_ids.add(mid)
             by_index[index] = point
@@ -180,7 +190,9 @@ def parse_surface_chests_from_data_js(js_text: str) -> list[ChestMarker]:
             continue
         try:
             lat, lng = float(pos[0]), float(pos[1])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not (math.isfinite(lat) and math.isfinite(lng)):
             continue
         name = str(entry.get("name") or entry.get("title") or item_id or "点位").strip()
         region = str(entry.get("region") or entry.get("area") or "").strip()
@@ -238,6 +250,14 @@ def _validate_asset_bytes(name: str, body: bytes) -> str | None:
         if not all_ids:
             return "上游 data.js 未解析出有效标点，已保留本地缓存"
     return None
+
+
+def _valid_cached_data(path: Path) -> bytes | None:
+    try:
+        body = path.read_bytes()
+    except OSError:
+        return None
+    return body if _validate_asset_bytes("data.js", body) is None else None
 
 
 class MobileAssetManager:
@@ -341,7 +361,16 @@ class MobileAssetManager:
         names = ["data.js", "leaflet.js", "leaflet.css"]
         if include_map_webp:
             names.append("map.webp")
-        missing = [n for n in names if not self.get_asset_path(n).exists()]
+        marker_path = self.get_asset_path("data.js")
+        if _valid_cached_data(marker_path) is None:
+            fallback = _valid_cached_data(self._gucia_dir / "data.js")
+            if fallback is not None:
+                self._atomic_write_bytes(marker_path, fallback)
+        missing = [
+            n for n in names
+            if (not self.get_asset_path(n).exists()
+                or (n == "data.js" and _valid_cached_data(self.get_asset_path(n)) is None))
+        ]
         if not missing:
             with self._lock:
                 self._refresh_marker_index()
@@ -379,7 +408,10 @@ class MobileAssetManager:
 
         for name in names:
             dest = self.get_asset_path(name)
-            saved_etag = self.get_etag(name) if dest.exists() else None
+            valid_cache = dest.exists() and (
+                name != "data.js" or _valid_cached_data(dest) is not None
+            )
+            saved_etag = self.get_etag(name) if valid_cache else None
             url = f"{self._base_url}{ASSET_PATHS[name]}"
             try:
                 resp = self._fetcher(url, saved_etag)
@@ -501,10 +533,33 @@ class MobileAssetManager:
 
         meta_key = f"gucia:{clean_lower}"
         exists = dest.exists() and dest.stat().st_size > 0
+        if clean_lower == "data.js":
+            # A partial cache must not pass the old nonempty-file check.
+            valid_body = _valid_cached_data(dest)
+            exists = valid_body is not None
+            if exists and _valid_cached_data(self.get_asset_path("data.js")) is None:
+                self._atomic_write_bytes(self.get_asset_path("data.js"), valid_body)
+                with self._lock:
+                    self._refresh_marker_index()
+            if not exists:
+                fallback = _valid_cached_data(self.get_asset_path("data.js"))
+                if fallback is not None:
+                    self._atomic_write_bytes(dest, fallback)
+                    with self._lock:
+                        self._refresh_marker_index()
+                    if not revalidate:
+                        return dest
+                    # The replacement body might have a different ETag.
+                    exists = True
+                    saved_etag = None
+                else:
+                    saved_etag = None
+            else:
+                saved_etag = self.get_etag(meta_key)
+        else:
+            saved_etag = self.get_etag(meta_key) if exists else None
         if exists and not revalidate:
             return dest
-
-        saved_etag = self.get_etag(meta_key) if exists else None
         url = f"{self._base_url}/" if clean_lower == "index.html" else f"{self._base_url}/{clean}"
         try:
             resp = self._fetcher(url, saved_etag)
