@@ -219,6 +219,7 @@ def create_app(
     auto_marker: AutoChestMarker | None = None,
     on_toggle_auto_mark: Callable[[bool], dict[str, Any]] | None = None,
     on_set_language: Callable[[str], str] | None = None,
+    on_set_performance: Callable[[str], float] | None = None,
 ) -> web.Application:
     app = web.Application()
     # Map WebSocket -> is_loopback
@@ -401,6 +402,8 @@ def create_app(
             return web.Response(status=404, text="Not found")
         return web.FileResponse(path=fpath, headers={"Content-Type": ctype, "Cache-Control": "no-cache"})
 
+    control_qr_cache: dict[str, str] = {}
+
     def _build_control_payload() -> dict[str, Any]:
         if control_state_getter is not None:
             st = dict(control_state_getter())
@@ -425,10 +428,20 @@ def create_app(
                 "monitor_index": cfg.monitor_index,
                 "lan_ips": detect_lan_ipv4_candidates() or ["127.0.0.1"],
             }
+        st["performance_mode"] = cfg.performance_mode
+        st["track_hz"] = cfg.track_hz
+        st["backup_warning"] = progress_store.backup_warning if progress_store else ""
+        st["recovered_backup"] = progress_store.recovered_backup if progress_store else None
         st.pop("mini_bgr", None)
         lan = st.get("lan") or {}
         if lan.get("enabled") and lan.get("pair_url"):
-            st["qr_svg"] = render_qr_svg(str(lan["pair_url"]), scale=5, border=2)
+            url = str(lan["pair_url"])
+            if control_qr_cache.get("key") != url:
+                control_qr_cache.clear()
+                control_qr_cache.update(key=url, svg=render_qr_svg(url, scale=5, border=2))
+            st["qr_svg"] = control_qr_cache["svg"]
+        else:
+            control_qr_cache.clear()
         st["type"] = "control_state"
         return st
 
@@ -569,6 +582,40 @@ def create_app(
         await _broadcast_raw(json.dumps({"type": "language_sync", "language": lang}, ensure_ascii=False))
         return web.json_response({"ok": True, "language": lang})
 
+    async def handle_ui_performance(request: web.Request) -> web.Response:
+        if not _is_loopback(request) or not _is_allowed_origin(request, cfg.port, True):
+            return web.json_response({"ok": False, "error": "Loopback only"}, status=403)
+        try:
+            body = await request.json()
+            mode = body.get("mode", "") if isinstance(body, dict) else ""
+            if mode not in ("eco", "balanced", "smooth"):
+                raise ValueError("Unknown performance mode")
+            hz = on_set_performance(mode) if on_set_performance else cfg.set_performance_mode(mode)
+        except (ValueError, TypeError, OSError) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        return web.json_response({"ok": True, "mode": mode, "track_hz": hz})
+
+    auto_mark_revisions: dict[tuple[str,float], tuple[int,int]] = {}
+
+    def _commit_auto_mark(ev: AutoMarkEvent) -> bool:
+        if progress_store is None or auto_marker is None:
+            return False
+        if progress_store.is_collected(ev.marker_id):
+            # A manual or other client edit won the race. Never claim it as ours.
+            if auto_marker.peek_undo() == ev:
+                auto_marker.pop_undo()
+            return False
+        try:
+            progress_store.set_single(ev.marker_id, True, surface_ids=_surface_ids())
+        except OSError:
+            if auto_marker.peek_undo() == ev:
+                auto_marker.pop_undo()
+            raise
+        auto_mark_revisions[(ev.marker_id,ev.timestamp)] = progress_store.marker_version(ev.marker_id)
+        while len(auto_mark_revisions)>25:
+            auto_mark_revisions.pop(next(iter(auto_mark_revisions)))
+        return True
+
     async def handle_auto_mark_undo(request: web.Request) -> web.Response:
         is_lb = _is_loopback(request)
         if not _is_allowed_origin(request, cfg.port, is_lb):
@@ -577,10 +624,19 @@ def create_app(
             return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
         if auto_marker is None or progress_store is None:
             return web.json_response({"ok": False, "error": "auto-mark unavailable"}, status=400)
-        ev = auto_marker.pop_undo()
+        ev = auto_marker.peek_undo()
         if ev is None:
             return web.json_response({"ok": False, "error": "没有可撤销的自动标箱记录"}, status=400)
-        progress_store.set_single(ev.marker_id, False, surface_ids=_surface_ids())
+        key = (ev.marker_id,ev.timestamp)
+        rev = auto_mark_revisions.get(key)
+        try:
+            snap = progress_store.set_single_if_version(ev.marker_id,False,rev,_surface_ids()) if rev is not None else None
+        except OSError as exc:
+            return web.json_response({"ok":False,"error":str(exc)},status=500)
+        auto_marker.pop_undo()
+        auto_mark_revisions.pop(key,None)
+        if snap is None:
+            return web.json_response({"ok":False,"error":"该点位在自动标点后已被手动修改，跳过撤销以保护新进度。"},status=409)
         await broadcast_progress()
         await broadcast_auto_mark({"mode": "undone", "marker_id": ev.marker_id, "name": ev.name})
         return web.json_response({"ok": True, "undone": ev.to_dict(), "auto_mark": auto_marker.get_status()})
@@ -601,7 +657,12 @@ def create_app(
         ev = auto_marker.confirm_pending(marker_id=mid or None)
         if ev is None:
             return web.json_response({"ok": False, "error": "当前没有待确认的宝箱"}, status=400)
-        progress_store.set_single(ev.marker_id, True, surface_ids=_surface_ids())
+        try:
+            committed = _commit_auto_mark(ev)
+        except OSError as exc:
+            return web.json_response({"ok":False,"error":str(exc)},status=500)
+        if not committed:
+            return web.json_response({"ok":False,"error":"点位已被手动标记，保留已有进度"},status=409)
         await broadcast_progress()
         await broadcast_auto_mark(ev)
         return web.json_response({"ok": True, "confirmed": ev.to_dict(), "auto_mark": auto_marker.get_status()})
@@ -1073,7 +1134,7 @@ def create_app(
                 snap = progress_store.clear_all(surface_ids=surf_ids)
                 await broadcast_progress(origin_client_id=client_id)
                 return web.json_response({"ok": True, **snap})
-        except ProgressValidationError as exc:
+        except (ProgressValidationError, OSError) as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
         return web.json_response({"ok": False, "error": f"unknown action: {action}"}, status=400)
@@ -1125,7 +1186,6 @@ def create_app(
     if frame_provider is not None:
         async def tracker_loop(app_ref: web.Application) -> None:
             loop = asyncio.get_running_loop()
-            interval = 1.0 / max(1.0, min(15.0, cfg.track_hz))
             last_big_check = 0.0
             try:
                 while True:
@@ -1177,7 +1237,8 @@ def create_app(
                             )
                             if ev is not None:
                                 if ev.mode == "auto":
-                                    progress_store.set_single(ev.marker_id, True, surface_ids=_surface_ids())
+                                    if not _commit_auto_mark(ev):
+                                        continue
                                     await broadcast_progress()
                                 await broadcast_auto_mark(ev)
                     except asyncio.CancelledError:
@@ -1188,6 +1249,7 @@ def create_app(
                         continue
 
                     elapsed = time.monotonic() - t0
+                    interval = 1.0 / max(1.0, min(15.0, cfg.track_hz))
                     await asyncio.sleep(max(0.02, interval - elapsed))
             except asyncio.CancelledError:
                 return
@@ -1286,6 +1348,7 @@ def create_app(
     app.router.add_post("/api/ui/switch-monitor", handle_ui_switch_monitor)
     app.router.add_post("/api/ui/auto-mark", handle_ui_auto_mark)
     app.router.add_post("/api/ui/language", handle_ui_language)
+    app.router.add_post("/api/ui/performance", handle_ui_performance)
     app.router.add_post("/api/auto-mark/undo", handle_auto_mark_undo)
     app.router.add_post("/api/auto-mark/confirm", handle_auto_mark_confirm)
     app.router.add_post("/api/auto-mark/dismiss", handle_auto_mark_dismiss)
@@ -1536,6 +1599,7 @@ class NavEngineService:
                     auto_marker=self.auto_marker,
                     on_toggle_auto_mark=self._toggle_auto_mark_from_ui,
                     on_set_language=self._set_language_from_ui,
+                    on_set_performance=self._set_performance_from_ui,
                 )
 
                 async def _boot() -> None:
@@ -1801,16 +1865,27 @@ class NavEngineService:
             save_config(self.cfg, self.config_path)
         return lang
 
+    def _set_performance_from_ui(self, mode: str) -> float:
+        with self._cfg_lock:
+            rate = self.cfg.set_performance_mode(mode)
+            save_config(self.cfg, self.config_path)
+        return rate
+
     def _get_control_state_for_web(self) -> dict[str, Any]:
         from tracker.capture import list_monitors
 
         snap = self.get_ui_snapshot()
-        try:
-            snap["monitors"] = list_monitors()
-        except Exception:
-            snap["monitors"] = [{"index": 1, "width": 1920, "height": 1080}]
+        now = time.monotonic()
+        cached = getattr(self, "_ui_hardware_cache", None)
+        if cached is None or now - cached[0] > 4.0:
+            try:
+                monitors = list_monitors()
+            except Exception:
+                monitors = [{"index": 1, "width": 1920, "height": 1080}]
+            ips = detect_lan_ipv4_candidates() or ["127.0.0.1"]
+            self._ui_hardware_cache = (now, monitors, ips)
+        _, snap["monitors"], snap["lan_ips"] = self._ui_hardware_cache
         snap["monitor_index"] = self.cfg.monitor_index
-        snap["lan_ips"] = detect_lan_ipv4_candidates() or ["127.0.0.1"]
         return snap
 
     async def _toggle_lan_from_ui(self, enabled: bool, ip: str) -> dict[str, Any]:

@@ -756,6 +756,14 @@ def launch_modern_app_window(url: str, data_dir: Path) -> subprocess.Popen[Any] 
     return subprocess.Popen(cmd)
 
 
+def startup_failure(ready: bool, err: str | None) -> str | None:
+    if err:
+        return err
+    if not ready:
+        return "启动超时：请检查网络能否访问 Gucia 地图、Python 依赖及 18765 端口，再重试。"
+    return None
+
+
 def main() -> None:
     _enable_dpi_awareness()
     parser = argparse.ArgumentParser(description="Silver Palace Unified Desktop Navigator")
@@ -793,9 +801,9 @@ def main() -> None:
         ready_evt.set()
 
     svc.start_background(on_ready=_on_ready)
-    ready_evt.wait(timeout=30.0)
-    if err_box["err"] is not None:
-        messagebox.showerror("白银之城导航启动失败", f"引擎启动失败：\n{err_box['err']}")
+    failure = startup_failure(ready_evt.wait(timeout=90.0), err_box["err"])
+    if failure is not None:
+        messagebox.showerror("白银之城导航启动失败", f"引擎启动失败：\n{failure}")
         svc.stop()
         return
 
@@ -808,4 +816,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        messagebox.showerror("白银之城导航启动失败", f"{exc}\n请检查依赖、地图网络、端口或本地进度文件；原进度文件不应手动删除。")

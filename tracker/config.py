@@ -45,6 +45,15 @@ class AppConfig:
     lan_token: str | None = None
     auto_mark_chests: bool = True
     language: str = "auto"
+    performance_mode: str = "balanced"
+
+    def set_performance_mode(self, mode: str) -> float:
+        rates = {"eco": 2.5, "balanced": 4.0, "smooth": 7.0}
+        if mode not in rates:
+            raise ValueError("Unknown performance mode")
+        self.performance_mode = mode
+        self.track_hz = rates[mode]
+        return self.track_hz
 
 
 def default_minimap_roi(mon_w: int, mon_h: int) -> RoiRect:
@@ -92,6 +101,7 @@ def load_config(path: Path) -> AppConfig:
         lan_token=(str(raw["lan_token"]).strip() or None) if raw.get("lan_token") is not None else None,
         auto_mark_chests=bool(raw.get("auto_mark_chests", True)),
         language=str(raw.get("language", "auto")).strip() or "auto",
+        performance_mode=str(raw.get("performance_mode", "balanced")) if raw.get("performance_mode") in ("eco","balanced","smooth") else "balanced",
     )
 
 
@@ -112,6 +122,7 @@ def save_config(cfg: AppConfig, path: Path) -> None:
             "lan_token": cfg.lan_token,
             "auto_mark_chests": bool(cfg.auto_mark_chests),
             "language": cfg.language,
+            "performance_mode": cfg.performance_mode,
         }
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

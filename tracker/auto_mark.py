@@ -412,6 +412,10 @@ class AutoChestMarker:
             self._pending_confirm = None
             return True
 
+    def peek_undo(self) -> AutoMarkEvent | None:
+        with self._lock:
+            return self._undo_stack[-1] if self._undo_stack else None
+
     def pop_undo(self) -> AutoMarkEvent | None:
         with self._lock:
             if not self._undo_stack:
@@ -430,4 +434,5 @@ class AutoChestMarker:
                 "can_undo": len(self._undo_stack) > 0,
                 "last_event": self._last_event.to_dict() if self._last_event else None,
                 "pending_confirm": self._pending_confirm.to_dict() if self._pending_confirm else None,
+                "history": [ev.to_dict() for ev in reversed(self._undo_stack)],
             }
