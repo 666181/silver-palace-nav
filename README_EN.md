@@ -1,5 +1,11 @@
 # Silver Palace Navigator (PC Secondary Monitor + Wireless Phone Companion)
 
+## What's new in v1.5.0
+- Nearby uncollected surface markers by category, with straight-line map-pixel distance (not a route). No suggestion when tracking is stale or indoors.
+- Last 25 auto-mark records in this session; undo protects subsequent manual changes.
+- Up to ten local recovery backups, including before import or clear; prior corrupted bytes are retained.
+- Adjustable HUD, 2.5/4/7 Hz performance modes, and first-run diagnostics. No automatic software updater or new runtime dependencies. Explicit first-run dependency install; upstream map still needs network on first use.
+
 [简体中文](README.md) | **English** | [日本語](README_JA.md)
 
 ![Showcase Overview](docs/showcase.png)
@@ -25,7 +31,7 @@ Just double-click a single launcher (**`白银之城导航.bat`**) to open the u
 ### Step 1: Launch the App
 Double-click **`白银之城导航.bat`**.
 - Requires Windows 10/11 and **Python 3.10+** (check *Add Python to PATH* during installation).
-- On first run, it automatically creates `.venv`, installs dependencies, and opens the standalone dark-gold desktop control center (closing the window cleanly stops the background engine).
+- On first run, it creates `.venv` and asks before downloading missing dependencies, and opens the standalone dark-gold desktop control center (closing the window cleanly stops the background engine).
 
 ### Step 2: Pick Your Display Mode (or Use Both Together)
 - **Second PC Monitor**: Click **"在浏览器打开副屏地图"** to open the full map in your browser and drag it to your second display — no browser extension needed.

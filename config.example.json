@@ -10,5 +10,6 @@
   "host": "127.0.0.1",
   "port": 18765,
   "auto_mark_chests": true,
-  "language": "auto"
+  "language": "auto",
+  "performance_mode": "balanced"
 }
