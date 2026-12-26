@@ -27,6 +27,20 @@ ASSET_PATHS: dict[str, str] = {
 }
 
 _MARKERS_ASSIGN_RE = re.compile(r"\bmarkersData\s*=\s*\[")
+# Gucia now packs records by field layout and column permutation. Recognize
+# only the known decoder wrapper, then parse its literal JSON argument.
+_PACKED_MARKERS_RE = re.compile(
+    r"\bmarkersData\s*=\s*\(\s*\(tables\)\s*=>\s*\{\s*"
+    r"const\s+points\s*=\s*\[\s*\]\s*;\s*"
+    r"for\s*\(const\s*\[fields,\s*columns,\s*records\]\s+of\s+tables\)\s*\{\s*"
+    r"for\s*\(const\s+row\s+of\s+records\)\s*\{\s*"
+    r"const\s+point\s*=\s*\{\s*\}\s*;\s*"
+    r"for\s*\(let\s+i\s*=\s*0\s*;\s*i\s*<\s*fields\.length\s*;\s*i\+\+\)"
+    r"\s*point\[fields\[i\]\]\s*=\s*row\[columns\[i\]\]\s*;\s*"
+    r"points\[row\[0\]\]\s*=\s*point\s*;\s*\}\s*\}\s*"
+    r"return\s+points\s*;\s*\}\s*\)\s*\(\s*"
+)
+
 # Explicit whitelist of stationary / in-place explore events that award 反应釜晶体 + 声望/盎司
 # right at the marker location. Moving/chase events (e.g. explore_cell 捕捉失控电胞,
 # explore_cat 猫咪出逃) are intentionally excluded because players finish far from the marker.
@@ -88,21 +102,61 @@ def _default_fetcher(url: str, if_none_match: str | None) -> FetchResponse:
         raise
 
 
-def parse_surface_chests_from_data_js(js_text: str) -> list[ChestMarker]:
-    """Extract surface chests and stationary crystal-reward explore events from Gucia data.js."""
+def _parse_marker_records(js_text: str) -> list[dict]:
+    """Read legacy JSON or the upstream packed JSON without executing JavaScript."""
     if not js_text:
         return []
+    decoder = json.JSONDecoder()
     match = _MARKERS_ASSIGN_RE.search(js_text)
+    if match:
+        try:
+            items, _ = decoder.raw_decode(js_text, match.end() - 1)
+        except (ValueError, RecursionError):
+            return []
+        return items if isinstance(items, list) else []
+    match = _PACKED_MARKERS_RE.search(js_text)
     if not match:
         return []
-    array_start = match.end() - 1
-    decoder = json.JSONDecoder()
     try:
-        items, _ = decoder.raw_decode(js_text, array_start)
-    except json.JSONDecodeError:
+        tables, end = decoder.raw_decode(js_text, match.end())
+    except (ValueError, RecursionError):
         return []
-    if not isinstance(items, list):
+    if not isinstance(tables, list) or not re.match(r"\s*\)\s*;", js_text[end:]):
         return []
+    by_index: dict[int, dict] = {}
+    seen_ids: set[str] = set()
+    for table in tables:
+        if not isinstance(table, list) or len(table) != 3:
+            return []
+        fields, columns, records = table
+        if not all(isinstance(value, list) for value in (fields, columns, records)):
+            return []
+        if (not fields or any(not isinstance(f, str) for f in fields)
+                or len(set(fields)) != len(fields)
+                or "id" not in fields or len(columns) != len(fields)
+                or any(type(c) is not int for c in columns)
+                or set(columns) != set(range(1, len(fields) + 1))):
+            return []
+        for row in records:
+            if not isinstance(row, list) or len(row) != len(fields) + 1:
+                return []
+            index = row[0]
+            if type(index) is not int or index < 0 or index in by_index:
+                return []
+            point = {field: row[column] for field, column in zip(fields, columns)}
+            mid = point.get("id")
+            if not isinstance(mid, str) or not mid or mid in seen_ids:
+                return []
+            seen_ids.add(mid)
+            by_index[index] = point
+    if set(by_index) != set(range(len(by_index))):
+        return []
+    return [by_index[i] for i in range(len(by_index))]
+
+
+def parse_surface_chests_from_data_js(js_text: str) -> list[ChestMarker]:
+    """Extract surface chests and stationary crystal-reward explore events from Gucia data.js."""
+    items = _parse_marker_records(js_text)
 
     chests: list[ChestMarker] = []
     for entry in items:
@@ -145,19 +199,7 @@ def parse_surface_chests_from_data_js(js_text: str) -> list[ChestMarker]:
 
 def parse_marker_ids_from_data_js(js_text: str) -> tuple[set[str], set[str]]:
     """Extract (all_marker_ids, surface_marker_ids) from Gucia Library data.js cleanly."""
-    if not js_text:
-        return (set(), set())
-    match = _MARKERS_ASSIGN_RE.search(js_text)
-    if not match:
-        return (set(), set())
-    array_start = match.end() - 1
-    decoder = json.JSONDecoder()
-    try:
-        items, _ = decoder.raw_decode(js_text, array_start)
-    except json.JSONDecodeError:
-        return (set(), set())
-    if not isinstance(items, list):
-        return (set(), set())
+    items = _parse_marker_records(js_text)
 
     all_ids: set[str] = set()
     surface_ids: set[str] = set()
