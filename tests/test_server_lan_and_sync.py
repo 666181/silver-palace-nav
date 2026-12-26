@@ -298,6 +298,7 @@ async def test_modern_app_ui_endpoints_are_strictly_loopback_only(tmp_path: Path
         assert (await client.get("/ws/control")).status == 403
         assert (await client.post("/api/ui/lan", json={"enabled": True, "ip": "192.168.0.5"})).status == 403
         assert (await client.post("/api/ui/select-roi")).status == 403
+        assert (await client.post("/api/ui/performance",json={"mode":"smooth"})).status == 403
 
         # Loopback works cleanly
         lb = {"X-Test-Client": "loopback"}
@@ -305,6 +306,9 @@ async def test_modern_app_ui_endpoints_are_strictly_loopback_only(tmp_path: Path
         assert page.status == 200
         assert "白银之城 · 副屏导航" in await page.text()
         assert (await client.get("/static/app.css", headers=lb)).status == 200
+        resp=await client.post("/api/ui/performance",json={"mode":"eco"},headers=lb)
+        assert resp.status==200 and (await resp.json())["track_hz"]==2.5
+        assert (await client.post("/api/ui/performance",json={"mode":"invalid"},headers=lb)).status==400
 
         toggled = await client.post("/api/ui/lan", json={"enabled": True, "ip": "192.168.0.5"}, headers=lb)
         assert toggled.status == 200
