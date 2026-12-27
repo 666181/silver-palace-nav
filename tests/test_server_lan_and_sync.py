@@ -30,6 +30,7 @@ def _make_asset_manager(tmp_path: Path) -> MobileAssetManager:
     gucia.mkdir(parents=True, exist_ok=True)
     (gucia / "index.html").write_text(
         '<!doctype html><html><head><title>Gucia</title></head><body>'
+        '<div id="map"></div><script src="./data.js?v=1"></script>'
         '<script src="./assets/vendor/leaflet/leaflet.js?v=1"></script>'
         '<script src="./main.js?v=1"></script></body></html>',
         encoding="utf-8",
@@ -38,6 +39,7 @@ def _make_asset_manager(tmp_path: Path) -> MobileAssetManager:
         'const markersData = [{"id":"BC0901","itemId":"chest_white","name":"宝箱-首冠区","pos":[100,100]}];',
         encoding="utf-8",
     )
+    (gucia / "main.js").write_text("window.mapReady=true;", encoding="utf-8")
     (cache / "leaflet.js").write_text("window.L={};", encoding="utf-8")
     (cache / "leaflet.css").write_text(".leaflet-container{}", encoding="utf-8")
     return MobileAssetManager(
@@ -325,7 +327,7 @@ async def test_gucia_invalid_first_load_explains_marker_error_instead_of_spinnin
     sm = NavStateMachine(AppConfig(), DummyBig(), DummyMini())
     def fetch(url, etag):
         if url.endswith("/"):
-            return FetchResponse(200, b'<html><body>loading map</body></html>')
+            return FetchResponse(200, b'<html><body><div id="map"></div><script src="assets/vendor/leaflet/leaflet.js"></script><script src="data.js"></script><script src="main.js"></script></body></html>' )
         return FetchResponse(200, b"<html>invalid data</html>")
     mgr=MobileAssetManager(tmp_path, fetcher=fetch)
     app=create_app(sm, asset_manager=mgr, loopback_checker=lambda _: True)

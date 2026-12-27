@@ -151,14 +151,14 @@ def test_gucia_site_file_proxy_caches_html_js_and_blocks_traversal(tmp_path: Pat
     def fake_fetch(url: str, if_none_match: str | None) -> FetchResponse:
         calls.append(url)
         if url.endswith("/"):
-            return FetchResponse(status=200, body=b"<html><head></head><body>ok</body></html>", etag='"idx1"')
+            return FetchResponse(status=200, body=b'<html><head></head><body><div id="map"></div><script src="assets/vendor/leaflet/leaflet.js"></script><script src="data.js"></script><script src="main.js"></script></body></html>' , etag='"idx1"')
         if url.endswith("/route.js"):
             return FetchResponse(status=200, body=b"console.log('route');", etag='"rt1"')
         return FetchResponse(status=404, body=b"", etag=None)
 
     mgr = MobileAssetManager(tmp_path, fetcher=fake_fetch)
     idx_path = mgr.get_or_fetch_gucia_file("index.html")
-    assert idx_path is not None and b"<body>ok</body>" in idx_path.read_bytes()
+    assert idx_path is not None and b'<div id="map">'  in idx_path.read_bytes()
     rt_path = mgr.get_or_fetch_gucia_file("route.js")
     assert rt_path is not None and b"route" in rt_path.read_bytes()
     # Second request served from local cache without network

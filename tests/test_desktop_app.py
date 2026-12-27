@@ -137,3 +137,15 @@ def test_desktop_app_window_smoke_construct_and_close(tmp_path: Path):
     finally:
         app.close()
     assert svc.stopped is True
+
+def test_app_browser_disables_sync_for_isolated_profile(tmp_path, monkeypatch):
+    from tracker import desktop_app
+    from unittest.mock import Mock
+    popen = Mock()
+    monkeypatch.setattr(desktop_app, "find_app_browser_executable", lambda: "msedge.exe")
+    monkeypatch.setattr(desktop_app.subprocess, "Popen", popen)
+    desktop_app.launch_modern_app_window("http://127.0.0.1:18765/app", tmp_path)
+    cmd = popen.call_args.args[0]
+    assert "--disable-sync" in cmd
+    assert "--no-first-run" in cmd
+    assert f"--user-data-dir={(tmp_path / 'app_window_profile').resolve()}" in cmd
