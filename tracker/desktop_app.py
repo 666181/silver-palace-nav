@@ -750,6 +750,7 @@ def launch_modern_app_window(url: str, data_dir: Path) -> subprocess.Popen[Any] 
         f"--user-data-dir={profile_dir}",
         "--window-size=980,680",
         "--no-first-run",
+        "--disable-sync",  # Keep the dedicated local control profile out of browser cloud sync.
         "--no-default-browser-check",
         "--disable-features=msEdgeSidebarV2",
     ]

@@ -756,9 +756,12 @@ def create_app(
         if idx_path is None or not idx_path.exists():
             return web.Response(
                 status=503,
-                text="首次运行无法连接 gucia-library.pages.dev 获取地图主页，请检查网络后刷新重试。",
+                text=(f"地图主页暂不可用（{asset_manager.get_homepage_error() or 'UNAVAILABLE'}）。"
+                      "请确认电脑能打开 https://gucia-library.pages.dev/，检查网络、代理或证书，恢复后刷新本页即可重试。"
+                      "无需重装或删除探索进度。\nMap homepage unavailable; check the network and reload."),
                 content_type="text/plain",
                 charset="utf-8",
+                headers={"Cache-Control": "no-cache"},
             )
         # Verify the critical marker data before emitting a map shell.
         # A failed fetch or unsupported upstream format must fail visibly
@@ -771,6 +774,17 @@ def create_app(
                       "请在电脑控制台点「检查更新」后刷新；若仍失败，请反馈故障自检。"
                       "已有探索进度不会因此删除。\n"
                       "Map marker data unavailable; check for map updates and retry."),
+                content_type="text/plain",
+                charset="utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
+        missing_dependencies = await loop.run_in_executor(None, asset_manager.ensure_gucia_dependencies, idx_path)
+        if missing_dependencies:
+            return web.Response(
+                status=503,
+                text=("地图必要资源未能加载：" + ", ".join(missing_dependencies[:6])
+                      + "。请检查电脑网络后刷新本页；无需重装或删除探索进度。\\n"
+                      "Map scripts/styles unavailable; check the network and reload."),
                 content_type="text/plain",
                 charset="utf-8",
                 headers={"Cache-Control": "no-cache"},
@@ -1016,7 +1030,7 @@ def create_app(
             res = await loop.run_in_executor(None, on_refresh_assets)
         elif asset_manager is not None:
             loop = asyncio.get_running_loop()
-            res = await loop.run_in_executor(None, asset_manager.sync_upstream)
+            res = await loop.run_in_executor(None, asset_manager.refresh_site_bundle)
             if res.updated_files:
                 ver = res.etags.get("data.js") or res.etags.get("map.webp") or str(int(res.checked_at))
                 await broadcast_assets_updated(res.updated_files, ver)
@@ -1698,10 +1712,7 @@ class NavEngineService:
 
     def refresh_assets_sync(self) -> AssetSyncResult:
         """Check upstream ETags, hot-swap map.webp CV assets if updated, and notify web clients."""
-        res = self.asset_manager.sync_upstream(include_map_webp=True)
-        idx_updated = self.asset_manager.refresh_gucia_site_index()
-        if idx_updated:
-            res.updated_files.extend(idx_updated)
+        res = self.asset_manager.refresh_site_bundle(include_map_webp=True)
         if "map.webp" in res.updated_files and self._big_matcher and self._mini_tracker:
             new_assets = load_map_assets(self.data_dir)
             self._big_matcher.update_assets(new_assets)
