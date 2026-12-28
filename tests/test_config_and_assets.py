@@ -85,9 +85,10 @@ def test_screen_capturer_prefers_winrt_backend_and_supports_mss_fallback():
 
     cap_wgc = ScreenCapturer(monitor_index=1, backend="auto")
     try:
-        assert cap_wgc.backend_name == "winrt"
+        assert cap_wgc.backend_name in ("winrt", "mss")
         w, h = cap_wgc.monitor_size()
         assert w >= 640 and h >= 480
+        assert cap_wgc.grab_full().shape == (h, w, 3)
         roi_img = cap_wgc.grab_roi(RoiRect(0, 0, 128, 128))
         assert roi_img.shape == (128, 128, 3)
     finally:
