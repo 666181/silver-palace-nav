@@ -198,7 +198,7 @@
       for (const m of st.monitors) {
         const opt = document.createElement("option");
         opt.value = String(m.index);
-        opt.textContent = t("monitor_label", { index: m.index, w: m.width, h: m.height });
+        opt.textContent = t(m.is_primary ? "monitor_primary_label" : "monitor_label", { index: m.index, w: m.width, h: m.height });
         if (m.index === st.monitor_index) opt.selected = true;
         sel.appendChild(opt);
       }
