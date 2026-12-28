@@ -25,11 +25,13 @@ def select_minimap_roi(config_path: Path, master: tk.Misc | None = None) -> RoiR
     cfg = load_config(config_path)
     capturer = ScreenCapturer(monitor_index=cfg.monitor_index, backend="mss")
     mon = capturer.monitor_rect
+    resolved_index = capturer.monitor_index
     capturer.close()
 
     mon_w, mon_h = mon["width"], mon["height"]
     mon_left, mon_top = mon["left"], mon["top"]
-    current = cfg.minimap_roi or default_minimap_roi(mon_w, mon_h)
+    current = cfg.minimap_roi if cfg.monitor_index == resolved_index else None
+    current = clamp_roi(current, mon_w, mon_h) if current else default_minimap_roi(mon_w, mon_h)
     selected: dict[str, RoiRect | None] = {"roi": current}
 
     root: tk.Tk | tk.Toplevel = tk.Toplevel(master) if master is not None else tk.Tk()
@@ -94,6 +96,7 @@ def select_minimap_roi(config_path: Path, master: tk.Misc | None = None) -> RoiR
     def on_confirm(_evt: tk.Event | None = None) -> None:
         roi = selected["roi"]
         if roi is not None:
+            cfg.monitor_index = resolved_index
             cfg.minimap_roi = roi
             cfg.minimap_scale = None  # force clean recalibration after ROI change
             save_config(cfg, config_path)

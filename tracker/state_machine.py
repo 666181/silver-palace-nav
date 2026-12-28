@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from tracker.config import AppConfig, px_to_leaflet
+from tracker.minimap_tracker import MinimapCalibration
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,7 @@ class NavStateMachine:
         self._mini = minimap_tracker
         self._on_scale_calibrated = on_scale_calibrated
         self._lock = threading.RLock()
+        self._capture_generation = 0
 
         self._state: str = "idle"
         self._state_before_pause: str = "idle"
@@ -76,6 +78,12 @@ class NavStateMachine:
 
         self._x: float = 3072.0
         self._y: float = 2048.0
+        # Recognition uses the most recent accepted raw map position; EMA is presentation only.
+        self._raw_xy: tuple[float, float] = (self._x, self._y)
+        self._pre_lock_raw_xy: tuple[float, float] = self._raw_xy
+        self._raw_motion: tuple[float, float] | None = None
+        self._raw_time_ms: int | None = None
+        self._weak_motion_candidate: tuple[float, float, int] | None = None
         self._heading: float = 0.0
         self._has_heading: bool = False
         self._confidence: float = 0.0
@@ -84,6 +92,10 @@ class NavStateMachine:
 
         # Big-map lock confirmation buffer
         self._candidate_xy: tuple[float, float] | None = None
+        self._candidate_has_icon = False
+        self._fallback_anchor: tuple[float, float] | None = None
+        self._fallback_match: MinimapCalibration | None = None
+        self._fallback_attempts = 0
         self._lock_confirmed: bool = False
         self._manual_bigmap_requested: bool = False
         self._bigmap_holding: bool = False
@@ -94,7 +106,14 @@ class NavStateMachine:
 
         # Consecutive miss counter
         self._miss_count: int = 0
+        self._last_wide_recovery_ms: int | None = None
+        self._wide_recovery_candidate: tuple[float, float] | None = None
         self._last_pose: PoseMessage = self._make_pose(0)
+
+    @property
+    def capture_generation(self) -> int:
+        with self._lock:
+            return self._capture_generation
 
     @property
     def state(self) -> str:
@@ -111,6 +130,14 @@ class NavStateMachine:
         with self._lock:
             return self._scale
 
+    def effective_track_hz(self, configured_hz: float) -> float:
+        # Eco stays at the configured rate when healthy. Acquisition is brief
+        # and needs enough actual frames to validate a tentative map anchor.
+        with self._lock:
+            if self._state in ("locking", "calibrating"):
+                return max(float(configured_hz), 4.0)
+            return float(configured_hz)
+
     def wants_bigmap_frame(self, elapsed_since_last_big: float) -> bool:
         """Decide whether a full-screen big-map grab is needed now (avoids SIFT during healthy tracking)."""
         with self._lock:
@@ -119,7 +146,7 @@ class NavStateMachine:
             if self._manual_bigmap_requested:
                 return elapsed_since_last_big >= 0.35
             if self._state == "locking":
-                return elapsed_since_last_big >= 0.45
+                return elapsed_since_last_big >= 0.35
             if self._state == "tracking":
                 # Zero full-screen grabs while minimap tracks cleanly; check immediately once minimap drops.
                 if self._bigmap_holding:
@@ -136,6 +163,8 @@ class NavStateMachine:
             self._state = "tracking"
             self._x = float(x)
             self._y = float(y)
+            self._raw_xy = (self._x, self._y)
+            self._clear_motion()
             self._heading = float(heading)
             self._has_heading = True
             self._confidence = 0.9
@@ -160,8 +189,56 @@ class NavStateMachine:
         self._last_pose = pose
         return pose
 
+    def _clear_motion(self) -> None:
+        self._raw_motion = None
+        self._raw_time_ms = None
+        self._weak_motion_candidate = None
+
+    def _motion_consistent(self, result: Any, now_ms: int) -> bool:
+        # Only an already-moving, continuously observed trajectory may bridge
+        # a short low-contrast gap. Do not relax the LOST/teleport guard.
+        if self._state != "tracking" or self._raw_motion is None or self._raw_time_ms is None:
+            return False
+        dt = (now_ms - self._raw_time_ms) / 1000.0
+        if not 0 < dt <= 1.8:
+            return False
+        vx, vy = self._raw_motion
+        speed = math.hypot(vx, vy)
+        dx, dy = result.map_x - self._raw_xy[0], result.map_y - self._raw_xy[1]
+        distance = math.hypot(dx, dy)
+        if speed < 8.0 or distance <= 0 or distance > self._cfg.max_jump_px:
+            return False
+        expected = speed * dt
+        prediction_error = math.hypot(dx - vx * dt, dy - vy * dt)
+        if ((dx * vx + dy * vy) / (distance * speed) < 0.45
+                or prediction_error > max(24.0, expected * 1.25)
+                or distance > expected * 2.0 + 15.0):
+            return False
+        if self._miss_count == 0:
+            return prediction_error <= max(12.0, expected * 0.60) and distance <= expected * 1.5 + 8.0
+        # After a missing frame, require two distinct temporally consistent
+        # observations before bridging a weaker, larger displacement.
+        prior = self._weak_motion_candidate
+        self._weak_motion_candidate = (result.map_x, result.map_y, now_ms)
+        if prior is None or not 0 < now_ms - prior[2] <= 600:
+            return False
+        ddx, ddy = result.map_x - prior[0], result.map_y - prior[1]
+        progress = math.hypot(ddx, ddy)
+        return (2.0 <= progress <= 40.0
+                and (ddx * vx + ddy * vy) / (progress * speed) >= 0.30)
+
+    def _reset_wide_recovery(self) -> None:
+        self._last_wide_recovery_ms = None
+        self._wide_recovery_candidate = None
+
     def handle_command(self, action: str) -> None:
         with self._lock:
+            if action in ("toggle_pause", "lock_bigmap", "recalibrate_scale"):
+                self._capture_generation += 1
+                self._clear_motion()
+                self._fallback_match = None
+                self._confidence = 0.0
+                self._reset_wide_recovery()
             if action == "toggle_pause":
                 if self._state == "paused":
                     self._state = self._state_before_pause
@@ -174,6 +251,10 @@ class NavStateMachine:
             elif action == "lock_bigmap":
                 self._manual_bigmap_requested = True
                 self._candidate_xy = None
+                self._candidate_has_icon = False
+                self._fallback_anchor = None
+                self._fallback_match = None
+                self._fallback_attempts = 0
                 self._lock_confirmed = False
                 self._bigmap_holding = False
                 self._last_failed_big_thumb = None
@@ -181,26 +262,99 @@ class NavStateMachine:
                 self._make_pose(self._last_pose.timestamp)
             elif action == "recalibrate_scale":
                 self._scale = None
+                self._fallback_match = None
                 self._last_mini_thumb = None
-                if self._state == "tracking":
+                self._last_failed_big_thumb = None
+                self._confidence = 0.0
+                self._miss_count = 0
+                # Re-selecting the ROI while LOST previously left the state
+                # permanently stuck: the local tracker requires a scale.
+                if self._state in ("tracking", "lost"):
                     self._state = "calibrating"
+                elif self._state == "paused" and self._state_before_pause in ("tracking", "lost"):
+                    self._state_before_pause = "calibrating"
+                elif (self._state == "locking" or
+                      (self._state == "paused" and self._state_before_pause == "locking")) and self._pre_lock_state in ("tracking", "lost"):
+                    self._pre_lock_state = "calibrating"
                 self._make_pose(self._last_pose.timestamp)
 
     def _call_calibrate(self, minimap_bgr: np.ndarray) -> Any:
+        ax, ay = self._fallback_anchor or (self._x, self._y)
         try:
             return self._mini.calibrate(
-                minimap_bgr, self._x, self._y, mode=self._mode, hint_heading=self._heading
+                minimap_bgr, ax, ay, mode=self._mode, hint_heading=self._heading
             )
         except TypeError:
-            return self._mini.calibrate(minimap_bgr, self._x, self._y)
+            return self._mini.calibrate(minimap_bgr, ax, ay)
 
     def _try_calibrate_and_track(self, minimap_bgr: np.ndarray) -> None:
-        cal = self._call_calibrate(minimap_bgr)
+        if self._fallback_anchor is not None and self._fallback_match is not None:
+            # Confirmation uses the first frame's verified scale and local
+            # search rather than another full multiscale calibration.
+            first = self._fallback_match
+            r = self._mini.track(minimap_bgr, first.map_x, first.map_y,
+                                 scale=first.scale, mode=first.mode,
+                                 prev_heading=first.heading_deg)
+            cal = MinimapCalibration(r.valid, getattr(r, "used_scale", first.scale),
+                                     first.mode, r.confidence, r.map_x, r.map_y,
+                                     r.heading_deg)
+        elif (self._fallback_anchor is not None and self._fallback_attempts < 2
+                and min(minimap_bgr.shape[:2]) >= 80):
+            # Fast first attempt for the normal gameplay zoom. Full calibration
+            # remains the fallback for custom ROI/zoom. The map center is still
+            # only a hypothesis and needs the same two-match validation.
+            ax, ay = self._fallback_anchor
+            pixels = min(minimap_bgr.shape[:2])
+            scale = self._scale or (270.0 / pixels)
+            radius = min(480, max(160, math.ceil(pixels * scale * 0.54 + 73)))
+            r = self._mini.track(minimap_bgr, ax, ay, scale=scale, mode=self._mode,
+                                 prev_heading=self._heading, search_radius=radius)
+            cal = MinimapCalibration(r.valid, getattr(r, "used_scale", scale),
+                                     self._mode, r.confidence, r.map_x, r.map_y, r.heading_deg)
+        else:
+            cal = self._call_calibrate(minimap_bgr)
+        if self._fallback_anchor is not None:
+            self._fallback_attempts += 1
+            # An iconless map viewport can be hundreds of pixels from the player.
+            # Only two consecutive nearby real minimap matches can confirm its center.
+            ax, ay = self._fallback_anchor
+            if (cal is None or not cal.success or not math.isfinite(cal.confidence)
+                    or not math.isfinite(cal.map_x) or not math.isfinite(cal.map_y)
+                    or math.hypot(cal.map_x - ax, cal.map_y - ay) > 65.0
+                    or cal.confidence < max(0.48, self._cfg.confidence_threshold + 0.04)):
+                self._fallback_match = None
+                self._state = "calibrating"
+                self._confidence = 0.0
+                if self._fallback_attempts >= 8:
+                    # An unverified viewport probably was panned or not gameplay.
+                    # Stop expensive per-tick calibration; wait for a fresh M view.
+                    self._fallback_anchor = None
+                    self._fallback_attempts = 0
+                    self._state = "lost" if self._scale is not None else "idle"
+                    self._last_failed_big_thumb = None
+                return
+            prior = self._fallback_match
+            self._fallback_match = cal
+            if prior is None or math.hypot(cal.map_x - prior.map_x, cal.map_y - prior.map_y) > 24.0:
+                self._state = "calibrating"
+                self._confidence = 0.0
+                if self._fallback_attempts >= 8:
+                    self._fallback_anchor = None
+                    self._fallback_match = None
+                    self._fallback_attempts = 0
+                    self._state = "lost" if self._scale is not None else "idle"
+                    self._last_failed_big_thumb = None
+                return
+            self._fallback_anchor = None
+            self._fallback_match = None
+            self._fallback_attempts = 0
         if cal is not None and cal.success:
             self._scale = cal.scale
             self._mode = cal.mode
             self._x = cal.map_x
             self._y = cal.map_y
+            self._raw_xy = (self._x, self._y)
+            self._clear_motion()
             if getattr(cal, "heading_deg", None) is not None:
                 self._heading = cal.heading_deg
                 self._has_heading = True
@@ -225,6 +379,8 @@ class NavStateMachine:
             if res.valid:
                 self._x = res.map_x
                 self._y = res.map_y
+                self._raw_xy = (self._x, self._y)
+                self._clear_motion()
                 if res.heading_deg is not None:
                     self._heading = res.heading_deg
                     self._has_heading = True
@@ -238,13 +394,58 @@ class NavStateMachine:
         self._state = "calibrating"
         self._confidence = cal.confidence if cal is not None else 0.0
 
+    def _try_wide_local_recovery(self, minimap_bgr: np.ndarray, now_ms: int) -> Any:
+        """Recover bounded movement during an occlusion; never guess across the map.
+
+        Only while LOST, and after the inexpensive normal search failed. An
+        expanded window compensates for template width consuming most of the
+        usual search radius. High confidence and two nearby confirmations are
+        mandatory before changing the published pose. Healthy tracking is unchanged.
+        """
+        if (self._scale is None or not math.isfinite(self._scale) or self._scale <= 0
+                or not math.isfinite(self._cfg.max_jump_px) or self._cfg.max_jump_px <= 0
+                or min(minimap_bgr.shape[:2]) < 48):
+            return None
+        prior_ms = self._last_wide_recovery_ms
+        age = None if prior_ms is None else now_ms - prior_ms
+        if age is not None and 0 <= age < 1000:
+            return None
+        if age is not None and (age < 0 or age > 4000):
+            self._wide_recovery_candidate = None
+
+        radius = min(480, math.ceil(self._cfg.max_jump_px + min(minimap_bgr.shape[:2]) * self._scale * 0.54 + 4))
+        if radius <= 160:
+            return None
+        self._last_wide_recovery_ms = now_ms
+        result = self._mini.track(
+            minimap_bgr, self._raw_xy[0], self._raw_xy[1], scale=self._scale, mode=self._mode,
+            prev_heading=self._heading, search_radius=radius
+        )
+        if (not result.valid or not math.isfinite(result.confidence)
+                or result.confidence < max(0.72, self._cfg.confidence_threshold + 0.20)
+                or not math.isfinite(result.map_x) or not math.isfinite(result.map_y)
+                or math.hypot(result.map_x - self._raw_xy[0], result.map_y - self._raw_xy[1]) > self._cfg.max_jump_px):
+            self._wide_recovery_candidate = None
+            return None
+        prior = self._wide_recovery_candidate
+        self._wide_recovery_candidate = (result.map_x, result.map_y)
+        if prior is not None and math.hypot(result.map_x - prior[0], result.map_y - prior[1]) <= 20.0:
+            self._reset_wide_recovery()
+            return result
+        return None
+
     def step(
         self,
         full_frame_bgr: np.ndarray | None,
         minimap_bgr: np.ndarray | None,
         now_ms: int,
+        frame_generation: int | None = None,
     ) -> PoseMessage:
         with self._lock:
+            # A frame captured before a ROI/monitor/command change cannot
+            # update the state or calibrate the newly selected region.
+            if frame_generation is not None and frame_generation != self._capture_generation:
+                return self._last_pose
             if self._state == "paused":
                 return self._make_pose(now_ms)
 
@@ -263,23 +464,61 @@ class NavStateMachine:
 
                 if not skip_sift:
                     allow_fallback = (
-                        self._state in ("idle", "lost", "locking") or self._manual_bigmap_requested
+                        self._state in ("idle", "lost")
+                        or (self._state == "locking" and not self._candidate_has_icon)
+                        or (self._state == "calibrating" and self._fallback_anchor is not None)
+                        or self._manual_bigmap_requested
                     )
                     bm = self._big.match_frame(full_frame_bgr, allow_center_fallback=allow_fallback)
 
                     if bm.matched:
                         self._last_failed_big_thumb = None
                         self._bigmap_holding = False
-                        self._confidence = min(1.0, bm.inliers / 80.0)
+                        # Map SIFT confidence describes alignment of the viewport,
+                        # not proof that its center is the player. Until gameplay
+                        # calibration succeeds, do not advertise a current position.
+                        self._confidence = 0.0
                         if self._state != "locking":
+                            self._reset_wide_recovery()
                             self._pre_lock_state = self._state
                             self._pre_lock_xy = (self._x, self._y)
+                            self._pre_lock_raw_xy = self._raw_xy
+                            self._clear_motion()
+                            self._candidate_xy = None
+                            self._candidate_has_icon = False
+                            self._lock_confirmed = False
+                            self._fallback_anchor = None
+                            self._fallback_match = None
 
+                        has_icon = bool(bm.player_icon_found)
+                        if self._candidate_has_icon and not has_icon:
+                            # Keep the actual icon candidate when its view is panned away.
+                            self._state = "locking"
+                            return self._make_pose(now_ms)
+                        if has_icon and not self._candidate_has_icon:
+                            self._candidate_xy = None
+                            self._lock_confirmed = False
+                            self._fallback_anchor = None
+                            self._fallback_match = None
+                        self._candidate_has_icon = has_icon
+                        if self._lock_confirmed and not has_icon:
+                            # Once a viewport-center hypothesis is confirmed as
+                            # stationary, further map panning cannot reposition it.
+                            self._state = "locking"
+                            return self._make_pose(now_ms)
                         if self._candidate_xy is not None:
                             dist = math.hypot(bm.map_x - self._candidate_xy[0], bm.map_y - self._candidate_xy[1])
                             if dist < 25.0:
-                                self._x = (bm.map_x + self._candidate_xy[0]) * 0.5
-                                self._y = (bm.map_y + self._candidate_xy[1]) * 0.5
+                                anchor = ((bm.map_x + self._candidate_xy[0]) * 0.5,
+                                          (bm.map_y + self._candidate_xy[1]) * 0.5)
+                                if has_icon:
+                                    self._x, self._y = anchor
+                                    self._raw_xy = anchor
+                                    self._fallback_anchor = None
+                                else:
+                                    self._fallback_anchor = anchor
+                                    self._fallback_match = None
+                                    self._fallback_attempts = 0
                                 self._lock_confirmed = True
                                 self._manual_bigmap_requested = False
                                 self._miss_count = 0
@@ -288,17 +527,18 @@ class NavStateMachine:
                                 self._lock_confirmed = False
                         else:
                             self._candidate_xy = (bm.map_x, bm.map_y)
-                            if self._pre_lock_state == "idle":
-                                self._x = bm.map_x
-                                self._y = bm.map_y
                             self._lock_confirmed = False
                         self._state = "locking"
                         return self._make_pose(now_ms)
 
-                    # Big map is visibly open and panned away (no player icon) while tracking:
-                    if getattr(bm, "bigmap_visible", False) and self._state == "tracking":
+                    # Do not feed the big-map overlay to the minimap tracker.
+                    if getattr(bm, "bigmap_visible", False) and self._state in ("tracking", "locking", "calibrating"):
                         self._bigmap_holding = True
+                        self._clear_motion()
                         self._miss_count = 0
+                        self._confidence = 0.0
+                        self._last_mini_thumb = None
+                        self._reset_wide_recovery()
                         return self._make_pose(now_ms)
 
                     self._bigmap_holding = False
@@ -307,21 +547,55 @@ class NavStateMachine:
 
                     # Big map closed while in locking state.
                     if self._state == "locking":
-                        if self._lock_confirmed and minimap_bgr is not None:
+                        if (not self._lock_confirmed and self._candidate_xy is not None
+                                and not self._candidate_has_icon):
+                            # A single aligned viewport is enough to propose
+                            # an anchor, never enough to publish a position.
+                            # Two gameplay matches are still required below.
+                            self._fallback_anchor = self._candidate_xy
+                            self._fallback_match = None
+                            self._fallback_attempts = 0
+                            self._lock_confirmed = True
+                        if self._lock_confirmed:
                             self._candidate_xy = None
                             self._lock_confirmed = False
-                            self._try_calibrate_and_track(minimap_bgr)
+                            # The game can hide the minimap during the close
+                            # animation/loading screen. Keep the confirmed anchor
+                            # and wait for the first usable minimap frame.
+                            self._state = "calibrating"
+                            self._confidence = 0.0
+                            if minimap_bgr is not None and minimap_bgr.size > 0:
+                                self._try_calibrate_and_track(minimap_bgr)
                             return self._make_pose(now_ms)
                         self._candidate_xy = None
+                        self._candidate_has_icon = False
+                        self._fallback_anchor = None
+                        self._fallback_match = None
                         self._lock_confirmed = False
                         self._state = self._pre_lock_state
                         self._x, self._y = self._pre_lock_xy
+                        self._raw_xy = self._pre_lock_raw_xy
+                        self._confidence = 0.0
                         return self._make_pose(now_ms)
+
+            # Full-screen checks are intentionally throttled. Between them
+            # hold the pose until a new full frame confirms the big map closed.
+            if self._bigmap_holding:
+                return self._make_pose(now_ms)
 
             # 2. If waiting for minimap calibration after lock.
             if self._state == "calibrating":
                 if minimap_bgr is not None:
                     self._try_calibrate_and_track(minimap_bgr)
+                return self._make_pose(now_ms)
+
+            # A missing frame cannot certify the last known position as current.
+            if self._state in ("tracking", "lost") and (minimap_bgr is None or minimap_bgr.size == 0):
+                self._confidence = 0.0
+                self._last_mini_thumb = None
+                self._miss_count += 1
+                if self._miss_count >= 5:
+                    self._state = "lost"
                 return self._make_pose(now_ms)
 
             # 3. Local minimap tracking (also supports passive recovery from LOST outdoors).
@@ -339,14 +613,31 @@ class NavStateMachine:
 
                 res = self._mini.track(
                     minimap_bgr,
-                    self._x,
-                    self._y,
+                    self._raw_xy[0],
+                    self._raw_xy[1],
                     scale=self._scale,
                     mode=self._mode,
                     prev_heading=self._heading,
                 )
-                if res.valid:
-                    jump = math.hypot(res.map_x - self._x, res.map_y - self._y)
+                valid = (res.valid and math.isfinite(res.confidence)
+                         and math.isfinite(res.map_x) and math.isfinite(res.map_y)
+                         and 0 <= res.map_x <= 6144 and 0 <= res.map_y <= 4096)
+                if valid:
+                    jump = math.hypot(res.map_x - self._raw_xy[0], res.map_y - self._raw_xy[1])
+                    # After loss, a low-score match to distant but similar
+                    # terrain must not establish a fresh position. Likewise
+                    # don't move on weak, sizable jumps while still tracking.
+                    if self._state == "lost" and res.confidence < max(0.55, self._cfg.confidence_threshold + 0.10):
+                        valid = False
+                    elif jump >= 20 and res.confidence < max(0.50, self._cfg.confidence_threshold + 0.08):
+                        valid = self._motion_consistent(res, now_ms)
+                if not valid and self._state == "lost":
+                    recovered = self._try_wide_local_recovery(minimap_bgr, now_ms)
+                    if recovered is not None:
+                        res = recovered
+                        valid = True
+                if valid:
+                    jump = math.hypot(res.map_x - self._raw_xy[0], res.map_y - self._raw_xy[1])
                     if jump > self._cfg.max_jump_px:
                         self._confidence = 0.0
                         self._last_mini_thumb = None
@@ -355,7 +646,31 @@ class NavStateMachine:
                             self._state = "lost"
                         return self._make_pose(now_ms)
 
-                    prev_x, prev_y = self._x, self._y
+                    self._reset_wide_recovery()
+                    # The tracker already tests +/-8% when zoom changes.
+                    # Keep a high-confidence nearby scale for this session;
+                    # do not persist it or chase low-confidence noise.
+                    used_scale = getattr(res, "used_scale", self._scale)
+                    if (res.confidence >= max(0.72, self._cfg.confidence_threshold + 0.20)
+                            and used_scale is not None and math.isfinite(used_scale)
+                            and 0.45 <= used_scale <= 3.20
+                            and self._scale is not None and self._scale > 0
+                            and 0.919 <= used_scale / self._scale <= 1.081):
+                        if abs(used_scale - self._scale) > 1e-6:
+                            self._scale = float(used_scale)
+                    prev_x, prev_y = self._raw_xy
+                    dt = None if self._raw_time_ms is None else (now_ms - self._raw_time_ms) / 1000.0
+                    if self._state == "tracking" and dt is not None and 0.08 <= dt <= 1.8:
+                        vx, vy = (res.map_x - prev_x) / dt, (res.map_y - prev_y) / dt
+                        if self._raw_motion is not None:
+                            vx = 0.55 * self._raw_motion[0] + 0.45 * vx
+                            vy = 0.55 * self._raw_motion[1] + 0.45 * vy
+                        self._raw_motion = (vx, vy)
+                    else:
+                        self._raw_motion = None
+                    self._raw_time_ms = now_ms
+                    self._weak_motion_candidate = None
+                    self._raw_xy = (float(res.map_x), float(res.map_y))
                     alpha = self._cfg.ema_alpha
                     if self._state == "lost":
                         self._x = res.map_x
@@ -384,7 +699,7 @@ class NavStateMachine:
                     self._last_mini_thumb = mini_thumb
                     return self._make_pose(now_ms)
 
-                self._confidence = res.confidence
+                self._confidence = 0.0
                 self._last_mini_thumb = None
                 self._miss_count += 1
                 if self._miss_count >= 5:
@@ -392,3 +707,4 @@ class NavStateMachine:
                 return self._make_pose(now_ms)
 
             return self._make_pose(now_ms)
+

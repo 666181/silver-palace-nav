@@ -60,6 +60,8 @@ class DesktopController:
             return f"定位追踪中 ({x:.0f}, {y:.0f})"
         if st == "locking":
             return "正在识别大地图锁点..."
+        if st == "calibrating":
+            return "正在标定小地图 · 若长时间失败请在游戏内按 M 重锁"
         if st == "paused":
             return "已暂停追踪"
         if st == "lost":
@@ -72,7 +74,7 @@ class DesktopController:
     def status_color(state: str) -> str:
         if state == "tracking":
             return OK
-        if state in ("locking", "idle", "loading"):
+        if state in ("locking", "idle", "loading", "calibrating"):
             return WARN
         return ERR
 
@@ -237,10 +239,11 @@ class SilverPalaceDesktopApp:
         self.btn_roi = self._make_btn(right_act, "框选小地图", self._on_select_roi)
         self.btn_roi.pack(side=tk.LEFT, padx=3)
 
-        mon_labels = [f"主屏 #{m['index']} ({m['width']}×{m['height']})" for m in self._monitors]
+        mon_labels = [f"{'主屏' if m.get('is_primary') else '显示器'} #{m['index']} ({m['width']}×{m['height']})" for m in self._monitors]
         self.var_monitor = tk.StringVar(value=mon_labels[0])
         for idx, m in enumerate(self._monitors):
-            if m["index"] == getattr(self.service.cfg, "monitor_index", 1):
+            configured = getattr(self.service.cfg, "monitor_index", 0)
+            if m["index"] == configured or (configured == 0 and m.get("is_primary")):
                 self.var_monitor.set(mon_labels[idx])
                 break
         self.cmb_monitor = ttk.Combobox(

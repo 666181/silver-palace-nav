@@ -345,7 +345,8 @@ class AutoChestMarker:
                 confirm_reason = "当前位置已丢失（按最后位置推断）"
             elif (t_now - self._last_lost_ts) <= self._recent_loss_grace_sec:
                 confirm_reason = "刚恢复定位，请确认是否为该点位"
-            elif anchor_conf < self._min_auto_confidence:
+            elif (not math.isfinite(pose_confidence) or pose_confidence < self._min_auto_confidence
+                  or anchor_conf < self._min_auto_confidence):
                 confirm_reason = "当前定位置信度偏低"
             elif dist > self._auto_radius_px:
                 confirm_reason = f"点位距离稍远（{int(round(dist))}px）"

@@ -23,7 +23,7 @@ from aiohttp import WSMsgType, web
 
 from tracker.auto_mark import AutoChestMarker, AutoMarkEvent, default_loot_roi
 from tracker.bigmap_matcher import BigMapMatcher
-from tracker.capture import ScreenCapturer
+from tracker.capture import ScreenCapturer, list_monitors
 from tracker.config import (
     AppConfig,
     RoiRect,
@@ -1225,10 +1225,25 @@ def create_app(
                         grabbed = await loop.run_in_executor(
                             worker_pool, frame_provider, need_big
                         )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        # A provider exception used to skip the state machine
+                        # entirely: an old high-confidence pose could last forever.
+                        latest_frame["bgr"] = None
+                        await loop.run_in_executor(worker_pool, state_machine.step, None, None, now_ms)
+                        await broadcast_pose()
+                        print(f"[白银之城导航] 抓屏失败（将重试）: {exc}", file=sys.stderr)
+                        await asyncio.sleep(0.15)
+                        continue
+                    try:
                         loot_bgr: np.ndarray | None = None
                         loot_src_h = 0
+                        generation = None
                         if isinstance(grabbed, tuple) and len(grabbed) >= 4:
                             full_bgr, mini_bgr, loot_bgr, loot_src_h = grabbed[0], grabbed[1], grabbed[2], int(grabbed[3])
+                            if len(grabbed) >= 5:
+                                generation = grabbed[4]
                         else:
                             full_bgr, mini_bgr = grabbed[0], grabbed[1]
                             if full_bgr is not None and full_bgr.size > 0:
@@ -1239,12 +1254,28 @@ def create_app(
 
                         if need_big:
                             last_big_check = t0
-                        if mini_bgr is not None and mini_bgr.size > 0:
-                            latest_frame["bgr"] = mini_bgr
-
-                        await loop.run_in_executor(
-                            worker_pool, state_machine.step, full_bgr, mini_bgr, now_ms
-                        )
+                        if generation is not None and generation != state_machine.capture_generation:
+                            latest_frame["bgr"] = None
+                            await asyncio.sleep(0.02)
+                            continue
+                        try:
+                            await loop.run_in_executor(
+                                worker_pool, state_machine.step, full_bgr, mini_bgr, now_ms, generation
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            # A decoder/recognizer exception is also an
+                            # unavailable pose; never retain high confidence.
+                            latest_frame["bgr"] = None
+                            await loop.run_in_executor(worker_pool, state_machine.step, None, None, now_ms)
+                            await broadcast_pose()
+                            raise
+                        if generation is not None and generation != state_machine.capture_generation:
+                            latest_frame["bgr"] = None
+                            await asyncio.sleep(0.02)
+                            continue
+                        latest_frame["bgr"] = mini_bgr if mini_bgr is not None and mini_bgr.size > 0 else None
                         await broadcast_pose()
 
                         if auto_marker is not None and progress_store is not None and asset_manager is not None:
@@ -1278,7 +1309,8 @@ def create_app(
                         continue
 
                     elapsed = time.monotonic() - t0
-                    interval = 1.0 / max(1.0, min(15.0, cfg.track_hz))
+                    effective_hz = getattr(state_machine, "effective_track_hz", lambda hz: hz)(cfg.track_hz)
+                    interval = 1.0 / max(1.0, min(15.0, effective_hz))
                     await asyncio.sleep(max(0.02, interval - elapsed))
             except asyncio.CancelledError:
                 return
@@ -1453,6 +1485,7 @@ class NavEngineService:
         self.auto_marker = AutoChestMarker(enabled=self.cfg.auto_mark_chests)
 
         self._cap_lock = threading.Lock()
+        self._monitor_switch_lock = threading.Lock()
         self._cfg_lock = threading.Lock()
         self._lan_lock = threading.Lock()
         self._capturer: ScreenCapturer | None = None
@@ -1573,14 +1606,24 @@ class NavEngineService:
                 else:
                     self._capturer = ScreenCapturer(monitor_index=self.cfg.monitor_index)
                     mon_w, mon_h = self._capturer.monitor_size()
+                    if self._capturer.monitor_index != self.cfg.monitor_index:
+                        # Fresh setup (0) or missing monitor: accurately record
+                        # selected screen and don't reuse geometry from another.
+                        with self._cfg_lock:
+                            self.cfg.monitor_index = self._capturer.monitor_index
+                            self.cfg.minimap_roi = None
+                            self.cfg.minimap_scale = None
+                            save_config(self.cfg, self.config_path)
+                        self._sm.handle_command("recalibrate_scale")
                     self._roi = self.cfg.minimap_roi or default_minimap_roi(mon_w, mon_h)
 
-                    def live_provider(need_big: bool) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None, int]:
+                    def live_provider(need_big: bool) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, int, int]:
                         with self._cap_lock:
                             cap = self._capturer
                             roi = self._roi
+                            generation = self._sm.capture_generation
                             if cap is None or roi is None:
-                                return (None, np.zeros((64, 64, 3), dtype=np.uint8), None, 0)
+                                return (None, None, None, 0, generation)
                             mon_w, mon_h = cap.monitor_size()
                             want_loot = (
                                 self.auto_marker.enabled
@@ -1598,13 +1641,13 @@ class NavEngineService:
                                     fh, fw = full_img.shape[:2]
                                     lr = default_loot_roi(fw, fh)
                                     loot_img = full_img[lr.y : lr.y + lr.height, lr.x : lr.x + lr.width].copy()
-                                    return (full_img, mini_img, loot_img, fh)
-                                return (full_img, mini_img, None, 0)
+                                    return (full_img, mini_img, loot_img, fh, generation)
+                                return (full_img, mini_img, None, 0, generation)
                             if want_loot:
                                 lr = default_loot_roi(mon_w, mon_h)
                                 mini_img, loot_img, fh = cap.grab_mini_and_loot(roi, lr)
-                                return (None, mini_img, loot_img, fh)
-                            return (None, cap.grab_roi(roi), None, 0)
+                                return (None, mini_img, loot_img, fh, generation)
+                            return (None, cap.grab_roi(roi), None, 0, generation)
 
                     provider = live_provider
 
@@ -1790,37 +1833,68 @@ class NavEngineService:
 
     def update_roi(self, roi: RoiRect) -> None:
         with self._cap_lock:
+            # Invalidate frames already captured from the old rectangle before
+            # saving new calibration settings and allowing another grab.
+            if self._sm is not None:
+                self._sm.handle_command("recalibrate_scale")
+            with self._cfg_lock:
+                previous = (self.cfg.minimap_roi, self.cfg.minimap_scale)
+                self.cfg.minimap_roi = roi
+                self.cfg.minimap_scale = None
+                try:
+                    save_config(self.cfg, self.config_path)
+                except Exception:
+                    self.cfg.minimap_roi, self.cfg.minimap_scale = previous
+                    raise
             self._roi = roi
-        with self._cfg_lock:
-            self.cfg.minimap_roi = roi
-            self.cfg.minimap_scale = None
-            save_config(self.cfg, self.config_path)
-        if self._sm is not None:
-            self._sm.handle_command("recalibrate_scale")
 
     def switch_monitor(self, monitor_index: int) -> None:
+        with self._monitor_switch_lock:
+            self._switch_monitor_locked(monitor_index)
+
+    def _switch_monitor_locked(self, monitor_index: int) -> None:
         target_idx = int(monitor_index)
+        target = next((m for m in list_monitors() if m["index"] == target_idx), None)
+        if target is None:
+            raise ValueError("所选显示器不存在，请刷新显示器列表")
+        with self._cap_lock:
+            current = self._capturer
+            if current is not None and current.monitor_index == target_idx:
+                rect = current.monitor_rect
+                if all(rect[k] == target[k] for k in ("left", "top", "width", "height")):
+                    # DXCAM camera instances are shared for an output; recreating
+                    # the same selection can release the camera still in use.
+                    return
         # Create and verify new capturer FIRST so failure never kills active capture.
         new_cap = ScreenCapturer(monitor_index=target_idx)
         mon_w, mon_h = new_cap.monitor_size()
         new_roi = default_minimap_roi(mon_w, mon_h)
         old_cap: ScreenCapturer | None = None
-        with self._cap_lock:
-            old_cap = self._capturer
-            self._capturer = new_cap
-            self._roi = new_roi
+        try:
+            with self._cap_lock:
+                if self._sm is not None:
+                    self._sm.handle_command("recalibrate_scale")
+                with self._cfg_lock:
+                    previous = (self.cfg.monitor_index, self.cfg.minimap_roi, self.cfg.minimap_scale)
+                    self.cfg.monitor_index = target_idx
+                    self.cfg.minimap_roi = new_roi
+                    self.cfg.minimap_scale = None
+                    try:
+                        save_config(self.cfg, self.config_path)
+                    except Exception:
+                        self.cfg.monitor_index, self.cfg.minimap_roi, self.cfg.minimap_scale = previous
+                        raise
+                old_cap = self._capturer
+                self._capturer = new_cap
+                self._roi = new_roi
+        except Exception:
+            new_cap.close()
+            raise
         if old_cap is not None:
             try:
                 old_cap.close()
             except Exception:
                 pass
-        with self._cfg_lock:
-            self.cfg.monitor_index = target_idx
-            self.cfg.minimap_roi = new_roi
-            self.cfg.minimap_scale = None
-            save_config(self.cfg, self.config_path)
-        if self._sm is not None:
-            self._sm.handle_command("recalibrate_scale")
 
     def get_ui_snapshot(self) -> dict[str, Any]:
         pose = self._sm.last_pose.to_dict() if self._sm is not None else {
@@ -1969,13 +2043,7 @@ class NavEngineService:
                 if after != before and self.config_path.exists():
                     reloaded = load_config(self.config_path)
                     if reloaded.minimap_roi is not None:
-                        with self._cap_lock:
-                            self._roi = reloaded.minimap_roi
-                        with self._cfg_lock:
-                            self.cfg.minimap_roi = reloaded.minimap_roi
-                            self.cfg.minimap_scale = None
-                        if self._sm is not None:
-                            self._sm.handle_command("recalibrate_scale")
+                        self.update_roi(reloaded.minimap_roi)
             except Exception:
                 pass
 
@@ -2057,14 +2125,21 @@ def main() -> None:
     else:
         capturer = ScreenCapturer(monitor_index=cfg.monitor_index)
         mon_w, mon_h = capturer.monitor_size()
+        if capturer.monitor_index != cfg.monitor_index:
+            cfg.monitor_index = capturer.monitor_index
+            cfg.minimap_roi = None
+            cfg.minimap_scale = None
+            save_config(cfg, args.config)
+            sm.handle_command("recalibrate_scale")
         roi: RoiRect = cfg.minimap_roi or default_minimap_roi(mon_w, mon_h)
         print(
             f"[白银之城导航] 抓屏显示器 #{cfg.monitor_index} ({mon_w}x{mon_h})，"
             f"后端={capturer.backend_name}，小地图框={roi}"
         )
 
-        def live_provider(need_big: bool) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None, int]:
+        def live_provider(need_big: bool) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None, int, int]:
             assert capturer is not None
+            generation = sm.capture_generation
             cw, ch = capturer.monitor_size()
             want_loot = (
                 auto_marker.enabled
@@ -2080,13 +2155,13 @@ def main() -> None:
                     fh, fw = full_img.shape[:2]
                     lr = default_loot_roi(fw, fh)
                     loot_img = full_img[lr.y : lr.y + lr.height, lr.x : lr.x + lr.width].copy()
-                    return (full_img, mini_img, loot_img, fh)
-                return (full_img, mini_img, None, 0)
+                    return (full_img, mini_img, loot_img, fh, generation)
+                return (full_img, mini_img, None, 0, generation)
             if want_loot:
                 lr = default_loot_roi(cw, ch)
                 mini_img, loot_img, fh = capturer.grab_mini_and_loot(roi, lr)
-                return (None, mini_img, loot_img, fh)
-            return (None, capturer.grab_roi(roi), None, 0)
+                return (None, mini_img, loot_img, fh, generation)
+            return (None, capturer.grab_roi(roi), None, 0, generation)
 
         provider = live_provider
 

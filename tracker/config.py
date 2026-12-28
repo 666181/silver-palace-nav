@@ -32,7 +32,7 @@ class RoiRect:
 
 @dataclass
 class AppConfig:
-    monitor_index: int = 1
+    monitor_index: int = 0  # 0 = auto-select physical primary; explicit saved indexes are preserved.
     minimap_roi: RoiRect | None = None
     minimap_scale: float | None = None
     minimap_mode: str = "north_up"
@@ -86,7 +86,7 @@ def load_config(path: Path) -> AppConfig:
     roi_raw = raw.get("minimap_roi")
     roi = RoiRect.from_dict(roi_raw) if isinstance(roi_raw, dict) else None
     return AppConfig(
-        monitor_index=int(raw.get("monitor_index", 1)),
+        monitor_index=int(raw.get("monitor_index", 0)),
         minimap_roi=roi,
         minimap_scale=(
             float(raw["minimap_scale"]) if raw.get("minimap_scale") is not None else None

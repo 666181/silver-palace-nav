@@ -199,6 +199,11 @@ class MinimapTracker:
             return fail
 
         mini_gray = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2GRAY)
+        # A uniform loading screen cannot provide any map features. Avoid
+        # dozens of resize/match operations on each black frame.
+        low, high, _, _ = cv2.minMaxLoc(mini_gray)
+        if high - low < 6.0:
+            return fail
         mini_edges = compute_edge_map(mini_gray)
         search_g, search_e, ox, oy = self._crop_search(anchor_x, anchor_y, half_size=450)
         if search_g.shape[0] < 100 or search_g.shape[1] < 100:
@@ -210,7 +215,9 @@ class MinimapTracker:
         best_score = -1.0
         best_scale = 1.0
         best_xy = (anchor_x, anchor_y)
-        for s in np.arange(0.55, 2.85, 0.10):
+        # Cover the full supported interval; the old coarse maximum
+        # 2.75 meant the fine search never reached 3.20.
+        for s in np.arange(0.45, 3.21, 0.10):
             score, rcx, rcy = _match_masked_patch(
                 search_g, search_e, mini_gray, mini_edges, float(s), derot_angle
             )
@@ -264,6 +271,13 @@ class MinimapTracker:
 
         mini_gray = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2GRAY)
         mini_edges = compute_edge_map(mini_gray)
+        # A fixed 320px window cannot even contain large zoomed-out
+        # minimap templates. Keep the existing window for usual small
+        # patches; grow only enough for template + bounded local movement.
+        if not math.isfinite(scale) or scale <= 0:
+            return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale)
+        template_half = min(minimap_bgr.shape[:2]) * scale * 0.54
+        search_radius = min(480, max(int(search_radius), math.ceil(template_half + 40)))
         search_g, search_e, ox, oy = self._crop_search(prev_x, prev_y, half_size=search_radius)
         if search_g.shape[0] < 60 or search_g.shape[1] < 60:
             return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale)

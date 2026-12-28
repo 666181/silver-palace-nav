@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import sys
 import threading
 import time
@@ -38,6 +39,32 @@ def ensure_dpi_awareness() -> None:
         _DPI_INITIALIZED = True
 
 
+def _is_primary_monitor(mon: dict[str, Any]) -> bool:
+    # Newer mss supplies is_primary. Older versions still report Windows'
+    # primary monitor at desktop coordinate (0, 0).
+    return bool(mon.get("is_primary", int(mon.get("left", 0)) == 0 and int(mon.get("top", 0)) == 0))
+
+
+def _matching_winrt_output(output_info: str, mon: dict[str, Any]) -> tuple[int, int] | None:
+    """Choose only an unambiguous DXGI adapter/output from public output_info.
+
+    MSS enumeration is not DXGI enumeration, and DXGI output indexes restart
+    for each adapter. Duplicate secondary geometries cannot be reliably mapped
+    from this public metadata; use the monitor-coordinate MSS backend instead.
+    """
+    expected = (int(mon["width"]), int(mon["height"]), _is_primary_monitor(mon))
+    pattern = re.compile(
+        r"Device\[(\d+)\]\s+Output\[(\d+)\]\s*:\s*Res:\(\s*(\d+)\s*,\s*(\d+)\s*\)"
+        r"\s+Rot:\s*\d+\s+Primary:\s*(True|False)\b", re.I
+    )
+    matches: list[tuple[int, int]] = []
+    for m in pattern.finditer(str(output_info)):
+        dev, out, w, h, primary = m.groups()
+        if (int(w), int(h), primary.lower() == "true") == expected:
+            matches.append((int(dev), int(out)))
+    return matches[0] if len(matches) == 1 else None
+
+
 class ScreenCapturer:
     """Zero-stall Windows Graphics Capture (dxcam[winrt]) screen capturer with mss fallback.
 
@@ -62,6 +89,7 @@ class ScreenCapturer:
         self._cam: Any = None
         self._cam_lock = threading.Lock()
         self._last_roi: np.ndarray | None = None
+        self._last_roi_region: tuple[int, int, int, int] | None = None
         self._last_full: np.ndarray | None = None
 
         if backend in ("auto", "winrt"):
@@ -79,8 +107,11 @@ class ScreenCapturer:
             os.environ.setdefault("DXCAM_WINRT_CURSOR_CAPTURE", "0")
             import dxcam  # type: ignore
 
-            output_idx = max(0, self._monitor_index - 1)
-            cam = dxcam.create(output_idx=output_idx, output_color="BGR", backend="winrt")
+            output = _matching_winrt_output(dxcam.output_info(), self._mon_rect)
+            if output is None:
+                return
+            device_idx, output_idx = output
+            cam = dxcam.create(device_idx=device_idx, output_idx=output_idx, output_color="BGR", backend="winrt")
             if cam is not None:
                 self._cam = cam
                 self._backend_name = "winrt"
@@ -105,7 +136,14 @@ class ScreenCapturer:
             return 0
         if 1 <= requested <= count:
             return requested
+        for index, mon in enumerate(sct.monitors[1:], start=1):
+            if _is_primary_monitor(mon):
+                return index
         return 1
+
+    @property
+    def monitor_index(self) -> int:
+        return self._monitor_index
 
     @property
     def monitor_rect(self) -> dict[str, int]:
@@ -115,27 +153,48 @@ class ScreenCapturer:
         return (int(self._mon_rect["width"]), int(self._mon_rect["height"]))
 
     def _winrt_grab(self, region: tuple[int, int, int, int] | None, cache_attr: str) -> np.ndarray:
-        assert self._cam is not None
+        if region is None:
+            w, h = self.monitor_size()
+        else:
+            w, h = region[2] - region[0], region[3] - region[1]
+        expected = (h, w, 3)
         with self._cam_lock:
-            frame = self._cam.grab(region=region)
-            if frame is None:
-                cached = getattr(self, cache_attr)
-                if cached is not None:
-                    if region is None or (
-                        cached.shape[1] == (region[2] - region[0])
-                        and cached.shape[0] == (region[3] - region[1])
-                    ):
-                        return cached
-                # First capture warmup: wait briefly for initial DWM frame delivery.
-                for _ in range(25):
-                    time.sleep(0.02)
-                    frame = self._cam.grab(region=region)
+            cam = self._cam
+            if cam is not None:
+                try:
+                    frame = cam.grab(region=region)
+                    if frame is None:
+                        cached = getattr(self, cache_attr)
+                        if (cached is not None and cached.shape == expected
+                                and (region is None or self._last_roi_region == region)):
+                            return cached
+                        # Wait briefly for initial frame; no new frame can
+                        # be normal for a static desktop.
+                        for _ in range(25):
+                            time.sleep(0.02)
+                            frame = cam.grab(region=region)
+                            if frame is not None:
+                                break
                     if frame is not None:
-                        break
-            if frame is not None:
-                setattr(self, cache_attr, frame)
-                return frame
-        # Fallback if WinRT temporarily yielded no initial frame.
+                        if frame.shape != expected or frame.dtype != np.uint8:
+                            raise RuntimeError(f"WinRT capture shape/type mismatch: {frame.shape}, expected {expected}")
+                        setattr(self, cache_attr, frame)
+                        if cache_attr == "_last_roi":
+                            self._last_roi_region = region
+                        return frame
+                except Exception:
+                    # A removed/reset GPU, rotation or driver failure should
+                    # not leave a stale GPU frame or permanently wedged tracker.
+                    self._cam = None
+                    self._backend_name = "mss"
+                    self._last_roi = None
+                    self._last_roi_region = None
+                    self._last_full = None
+                    try:
+                        cam.release()
+                    except Exception:
+                        pass
+        # Correct monitor fallback. Temporary no-new-frame is not a driver fault.
         return self._mss_grab_region(region)
 
     def _mss_grab_region(self, region: tuple[int, int, int, int] | None) -> np.ndarray:
@@ -222,6 +281,7 @@ def list_monitors() -> list[dict[str, int]]:
                     "top": int(mon["top"]),
                     "width": int(mon["width"]),
                     "height": int(mon["height"]),
+                    "is_primary": _is_primary_monitor(mon),
                 }
             )
         return out
