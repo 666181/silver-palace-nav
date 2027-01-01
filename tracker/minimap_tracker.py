@@ -105,6 +105,29 @@ def _rotate_image(img: np.ndarray, angle_deg: float) -> np.ndarray:
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
+def _build_clean_minimap_mask(tpl_bgr: np.ndarray | None, side: int) -> np.ndarray:
+    """Exclude floating bright white/cyan/red UI icons from the annular terrain ring mask."""
+    mask = build_annular_mask(side)
+    if tpl_bgr is None or tpl_bgr.shape[0] != side or tpl_bgr.shape[1] != side:
+        return mask
+    hsv = cv2.cvtColor(tpl_bgr, cv2.COLOR_BGR2HSV)
+    h = hsv[:, :, 0]
+    s = hsv[:, :, 1]
+    v = hsv[:, :, 2]
+    ui_icon = (
+        ((v >= 205) & (s <= 65))
+        | ((h >= 85) & (h <= 115) & (s >= 90) & (v >= 140))
+        | (((h <= 8) | (h >= 168)) & (s >= 120) & (v >= 140))
+    )
+    if not np.any(ui_icon):
+        return mask
+    ui_u8 = cv2.dilate(ui_icon.astype(np.uint8) * 255, np.ones((3, 3), np.uint8))
+    cand = cv2.bitwise_and(mask, cv2.bitwise_not(ui_u8))
+    if int(cand.sum()) >= int(mask.sum() * 0.40):
+        return cand
+    return mask
+
+
 def _match_masked_patch(
     search_gray: np.ndarray,
     search_edges: np.ndarray,
@@ -112,6 +135,7 @@ def _match_masked_patch(
     mini_edges: np.ndarray,
     scale: float,
     angle_deg: float = 0.0,
+    mini_bgr: np.ndarray | None = None,
 ) -> tuple[float, float, float]:
     """Match resized/masked minimap onto search crop. Returns (score, rel_cx, rel_cy)."""
     mh, mw = mini_gray.shape[:2]
@@ -137,11 +161,14 @@ def _match_masked_patch(
     interp = cv2.INTER_AREA if side < min(mh, mw) else cv2.INTER_LINEAR
     tpl_g = cv2.resize(mini_gray, (side, side), interpolation=interp)
     tpl_e = cv2.resize(mini_edges, (side, side), interpolation=interp)
+    tpl_bgr = cv2.resize(mini_bgr, (side, side), interpolation=interp) if mini_bgr is not None else None
     if abs(angle_deg) > 0.5:
         tpl_g = _rotate_image(tpl_g, angle_deg)
         tpl_e = _rotate_image(tpl_e, angle_deg)
+        if tpl_bgr is not None:
+            tpl_bgr = _rotate_image(tpl_bgr, angle_deg)
 
-    mask = build_annular_mask(side)
+    mask = _build_clean_minimap_mask(tpl_bgr, side)
     ring_vals = tpl_g[mask > 0]
     if ring_vals.size < 32 or float(np.std(ring_vals)) < 6.0:
         return (0.0, 0.0, 0.0)
@@ -199,6 +226,11 @@ class MinimapTracker:
             return fail
 
         mini_gray = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2GRAY)
+        # A uniform loading screen cannot provide any map features. Avoid
+        # dozens of resize/match operations on each black frame.
+        low, high, _, _ = cv2.minMaxLoc(mini_gray)
+        if high - low < 6.0:
+            return fail
         mini_edges = compute_edge_map(mini_gray)
         search_g, search_e, ox, oy = self._crop_search(anchor_x, anchor_y, half_size=450)
         if search_g.shape[0] < 100 or search_g.shape[1] < 100:
@@ -210,9 +242,11 @@ class MinimapTracker:
         best_score = -1.0
         best_scale = 1.0
         best_xy = (anchor_x, anchor_y)
-        for s in np.arange(0.55, 2.85, 0.10):
+        # Cover the full supported interval; the old coarse maximum
+        # 2.75 meant the fine search never reached 3.20.
+        for s in np.arange(0.45, 3.21, 0.10):
             score, rcx, rcy = _match_masked_patch(
-                search_g, search_e, mini_gray, mini_edges, float(s), derot_angle
+                search_g, search_e, mini_gray, mini_edges, float(s), derot_angle, mini_bgr=minimap_bgr
             )
             if score > best_score:
                 best_score = score
@@ -223,7 +257,7 @@ class MinimapTracker:
         hi = min(3.20, best_scale + 0.12)
         for s in np.arange(lo, hi + 1e-6, 0.02):
             score, rcx, rcy = _match_masked_patch(
-                search_g, search_e, mini_gray, mini_edges, float(s), derot_angle
+                search_g, search_e, mini_gray, mini_edges, float(s), derot_angle, mini_bgr=minimap_bgr
             )
             if score > best_score:
                 best_score = score
@@ -264,6 +298,13 @@ class MinimapTracker:
 
         mini_gray = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2GRAY)
         mini_edges = compute_edge_map(mini_gray)
+        # A fixed 320px window cannot even contain large zoomed-out
+        # minimap templates. Keep the existing window for usual small
+        # patches; grow only enough for template + bounded local movement.
+        if not math.isfinite(scale) or scale <= 0:
+            return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale)
+        template_half = min(minimap_bgr.shape[:2]) * scale * 0.54
+        search_radius = min(480, max(int(search_radius), math.ceil(template_half + 40)))
         search_g, search_e, ox, oy = self._crop_search(prev_x, prev_y, half_size=search_radius)
         if search_g.shape[0] < 60 or search_g.shape[1] < 60:
             return MinimapTrackResult(False, prev_x, prev_y, prev_heading, 0.0, scale)
@@ -280,25 +321,37 @@ class MinimapTracker:
 
         for ang in angles:
             derot = -ang if mode == "rotating" else 0.0
-            score, rcx, rcy = _match_masked_patch(search_g, search_e, mini_gray, mini_edges, scale, derot)
+            score, rcx, rcy = _match_masked_patch(
+                search_g, search_e, mini_gray, mini_edges, scale, derot, mini_bgr=minimap_bgr
+            )
             if score > best_score:
                 best_score = score
                 best_xy = (ox + rcx, oy + rcy)
                 best_scale = scale
                 best_angle = ang
 
-        # Multi-scale fallback for subtle mount/sprint zoom drift.
+        # Multi-scale fallback for mount/Pegasus/sprint minimap zoom drift.
         if best_score < 0.62:
             derot = -best_angle if mode == "rotating" else 0.0
             for mult in (0.92, 1.08):
                 cand_scale = scale * mult
                 score, rcx, rcy = _match_masked_patch(
-                    search_g, search_e, mini_gray, mini_edges, cand_scale, derot
+                    search_g, search_e, mini_gray, mini_edges, cand_scale, derot, mini_bgr=minimap_bgr
                 )
                 if score > best_score:
                     best_score = score
                     best_xy = (ox + rcx, oy + rcy)
                     best_scale = cand_scale
+            if best_score < 0.48:
+                for mult in (0.80, 1.20, 1.35):
+                    cand_scale = scale * mult
+                    score, rcx, rcy = _match_masked_patch(
+                        search_g, search_e, mini_gray, mini_edges, cand_scale, derot, mini_bgr=minimap_bgr
+                    )
+                    if score > best_score:
+                        best_score = score
+                        best_xy = (ox + rcx, oy + rcy)
+                        best_scale = cand_scale
 
         valid = best_score >= self._conf_thresh
         heading: float | None = prev_heading

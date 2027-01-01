@@ -1,5 +1,10 @@
 # Silver Palace Navigator (PC Secondary Monitor + Wireless Phone Companion)
 
+## What's new in v1.5.2 (2027-01-02)
+- **Fixed Big-Map Lock Stalls**: Unified the WinRT 7Hz capture buffer so minimap grabs never starve full-screen big-map frames; direct golden player-chevron detection locks on frame 1 without triggering redundant multiscale recalibration storms.
+- **Much Higher Tracking Stability**: Dynamically masks bright white/cyan/red floating UI icons on the minimap ring, expands mount/Pegasus zoom-drift handling (`0.80x–1.35x`), adds a `1.8s` continuous-miss guard against brief animations, and widens outdoor auto-recovery up to `360px`.
+- **Fixed Multi-Monitor Capture & ROI Selector**: Accurately maps DXGI adapters/outputs instead of guessing by index; uses native Win32 `SetWindowPos` / `GetCursorPos` for negative-coordinate and mixed-DPI secondary screens, plus press **`Tab`** inside the ROI selector to switch monitors on the fly.
+
 ## v1.5.1 fix (2026-12-26)
 - Support Gucia’s new packed marker format as well as the legacy format, fixing a map-loading failure on fresh installations. Parse literal JSON without executing the decoder; no additional runtime dependencies.
 - Back up progress, manually download the new release, restart, and check for map updates in the console. Do not delete existing progress or cache.

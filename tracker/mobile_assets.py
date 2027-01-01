@@ -4,12 +4,17 @@ import json
 import math
 import os
 import re
+import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
 from typing import Callable
 
 import cv2
@@ -249,6 +254,13 @@ def _validate_asset_bytes(name: str, body: bytes) -> str | None:
         all_ids, _ = parse_marker_ids_from_data_js(text)
         if not all_ids:
             return "上游 data.js 未解析出有效标点，已保留本地缓存"
+    elif name.lower().endswith((".js", ".css")):
+        try:
+            text = body.decode("utf-8-sig").lstrip()
+        except UnicodeError:
+            return f"Invalid UTF-8 in {name}"
+        if not text or text.startswith("<") or "\x00" in text:
+            return f"Invalid script or stylesheet: {name}"
     return None
 
 
@@ -258,6 +270,74 @@ def _valid_cached_data(path: Path) -> bytes | None:
     except OSError:
         return None
     return body if _validate_asset_bytes("data.js", body) is None else None
+
+
+class _GuciaHomepageParser(HTMLParser):
+    """Recognize the map shell without executing upstream code."""
+    def __init__(self) -> None:
+        super().__init__()
+        self.map_found = False
+        self.local_scripts: set[str] = set()
+        self.local_resources: dict[str, str] = {}
+        self.closed: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = dict(attrs)
+        if tag == "div" and attr.get("id") == "map":
+            self.map_found = True
+        source = None
+        if tag == "script":
+            source = attr.get("src")
+        elif tag == "link" and "stylesheet" in (attr.get("rel") or "").lower().split():
+            source = attr.get("href")
+        if source:
+            url = urlsplit(source)
+            if not url.scheme and not url.netloc:
+                path = url.path.removeprefix("./").lstrip("/")
+                if tag == "script":
+                    self.local_scripts.add(path)
+                if (".." not in path and _SAFE_GUCIA_REL_RE.fullmatch(path)
+                        and path.lower().endswith((".js", ".css"))):
+                    self.local_resources[path] = path + ("?" + url.query if url.query else "")
+
+    def handle_endtag(self, tag: str) -> None:
+        self.closed.add(tag)
+
+
+def _valid_gucia_homepage(body: bytes) -> bool:
+    try:
+        parser = _GuciaHomepageParser()
+        parser.feed(body.decode("utf-8"))
+        parser.close()
+        return (parser.map_found
+                and {"html", "body"}.issubset(parser.closed)
+                and {"data.js", "main.js", "assets/vendor/leaflet/leaflet.js"}.issubset(parser.local_scripts))
+    except (UnicodeError, ValueError, AssertionError):
+        return False
+
+
+def _homepage_error_code(exc: Exception) -> str:
+    # Return only fixed categories/status codes, never proxy URLs, credentials,
+    # DNS names, certificate contents, or raw exception messages.
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP_{exc.code}" if type(exc.code) is int and 100 <= exc.code <= 599 else "HTTP"
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, ssl.SSLError):
+        return "TLS"
+    if isinstance(cause, socket.gaierror):
+        return "DNS"
+    if isinstance(cause, TimeoutError):
+        return "TIMEOUT"
+    if isinstance(cause, str) and ("tunnel connection failed" in cause.lower()
+                                  or "proxy authentication required" in cause.lower()):
+        return "PROXY"
+    if isinstance(cause, OSError) and "tunnel connection failed" in str(cause).lower():
+        return "PROXY"
+    return "NETWORK"
+
+
+class _BundleRejected(ValueError):
+    """An explicitly classified upstream bundle failure."""
 
 
 class MobileAssetManager:
@@ -277,6 +357,9 @@ class MobileAssetManager:
         self._fetcher = fetcher or _default_fetcher
         self._lock = threading.RLock()
         self._io_lock = threading.RLock()
+        self._index_lock = threading.RLock()
+        self._bundle_lock = threading.RLock()
+        self._homepage_error: str | None = None
         self._meta: dict[str, dict[str, object]] = self._load_meta()
         self._all_ids: set[str] = set()
         self._surface_ids: set[str] = set()
@@ -509,6 +592,54 @@ class MobileAssetManager:
         self._atomic_write_bytes(dest, resp.body)
         return dest
 
+    def get_homepage_error(self) -> str | None:
+        with self._index_lock:
+            return self._homepage_error
+
+    def _get_or_fetch_gucia_index(self, dest: Path, revalidate: bool) -> Path | None:
+        """Never cache a maintenance/portal page or overwrite last known good HTML."""
+        with self._index_lock:
+            try:
+                valid_cache = _valid_gucia_homepage(dest.read_bytes())
+            except OSError:
+                valid_cache = False
+            if valid_cache and not revalidate:
+                return dest
+            key = "gucia:index.html"
+            # An invalid or absent local copy cannot validate a server 304.
+            etag = self.get_etag(key) if valid_cache else None
+            try:
+                resp = self._fetcher(f"{self._base_url}/", etag)
+            except Exception as exc:
+                self._homepage_error = _homepage_error_code(exc)
+                return dest if valid_cache else None
+            if resp.status == 304 and valid_cache:
+                self._homepage_error = None
+                return dest
+            if resp.status != 200:
+                self._homepage_error = f"HTTP_{resp.status}"
+                return dest if valid_cache else None
+            if not _valid_gucia_homepage(resp.body):
+                self._homepage_error = "INVALID_HOMEPAGE"
+                return dest if valid_cache else None
+            try:
+                self._atomic_write_bytes(dest, resp.body)
+            except OSError:
+                self._homepage_error = "CACHE_WRITE"
+                return dest if valid_cache else None
+            with self._lock:
+                self._meta[key] = {
+                    "etag": resp.etag or f'"{int(time.time())}-{len(resp.body)}"',
+                    "updated_at": time.time(),
+                    "size": len(resp.body),
+                }
+                try:
+                    self._save_meta()
+                except OSError:
+                    pass
+            self._homepage_error = None
+            return dest
+
     def get_or_fetch_gucia_file(self, rel_path: str, revalidate: bool = False) -> Path | None:
         """Transparently cache and serve any static file from gucia-library.pages.dev."""
         clean = rel_path.strip().lstrip("/").replace("\\", "/")
@@ -530,6 +661,9 @@ class MobileAssetManager:
         dest = (root_dir / clean).resolve()
         if root_dir not in dest.parents:
             return None
+
+        if clean_lower == "index.html":
+            return self._get_or_fetch_gucia_index(dest, revalidate)
 
         meta_key = f"gucia:{clean_lower}"
         exists = dest.exists() and dest.stat().st_size > 0
@@ -557,6 +691,21 @@ class MobileAssetManager:
             else:
                 saved_etag = self.get_etag(meta_key)
         else:
+            if exists and clean_lower.endswith((".js", ".css")):
+                try:
+                    exists = _validate_asset_bytes(clean_lower, dest.read_bytes()) is None
+                except OSError:
+                    exists = False
+            # Both local endpoints use the same Leaflet resources.
+            if not exists and not revalidate and clean_lower in {
+                "assets/vendor/leaflet/leaflet.js", "assets/vendor/leaflet/leaflet.css"
+            }:
+                fallback = self.get_asset_path(Path(clean_lower).name)
+                try:
+                    if _validate_asset_bytes(clean_lower, fallback.read_bytes()) is None:
+                        return fallback
+                except OSError:
+                    pass
             saved_etag = self.get_etag(meta_key) if exists else None
         if exists and not revalidate:
             return dest
@@ -571,9 +720,9 @@ class MobileAssetManager:
         if resp.status != 200 or not resp.body:
             return dest if exists else None
 
-        if clean_lower == "data.js":
-            # Reject captive-portal HTML or truncated JS before touching caches
-            if _validate_asset_bytes("data.js", resp.body) is not None:
+        if clean_lower.endswith((".js", ".css")):
+            # Reject captive-portal HTML and corrupt text before touching caches.
+            if _validate_asset_bytes(clean_lower, resp.body) is not None:
                 return dest if exists else None
 
         self._atomic_write_bytes(dest, resp.body)
@@ -593,19 +742,172 @@ class MobileAssetManager:
                 pass
         return dest
 
+    def ensure_gucia_dependencies(self, index_path: Path) -> list[str]:
+        """Verify linked local JS/CSS before serving a page that needs them."""
+        parser = _GuciaHomepageParser()
+        parser.feed(index_path.read_text(encoding="utf-8"))
+        parser.close()
+        names = [n for n in parser.local_resources if n != "data.js"]
+
+        def available(name):
+            try:
+                return self.get_or_fetch_gucia_file(name) is not None
+            except OSError:
+                return False
+        # Like a browser's normal connection limit; no new runtime dependency.
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            return [n for n, ok in zip(names, pool.map(available, names)) if not ok]
+
+    def refresh_site_bundle(
+        self, include_map_webp: bool = True, *, only_if_homepage_changed: bool = False
+    ) -> AssetSyncResult:
+        """Stage all referenced scripts, styles, marker data and map before replacing cache.
+
+        A network/format failure anywhere in the bundle leaves existing files and
+        ETags untouched. Browser-only images/icons remain lazily cached.
+        """
+        with self._bundle_lock:
+            now = time.time()
+            self._homepage_error = None
+            staged: dict[str, tuple[bytes, str | None, bytes | None]] = {}
+
+            def result(updated=(), warning=None, offline=False):
+                with self._lock:
+                    return AssetSyncResult(
+                        updated_files=list(updated), checked_at=now, offline=offline,
+                        warning=warning, all_marker_ids=set(self._all_ids),
+                        surface_marker_ids=set(self._surface_ids), etags=self.get_all_etags(),
+                    )
+
+            def stage(name: str, request_path: str, dest: Path, key: str):
+                try:
+                    old = dest.read_bytes()
+                except OSError:
+                    old = None
+                validation_name = "map.webp" if name == "assets/map.webp" else name
+                valid = old is not None and (
+                    _valid_gucia_homepage(old) if name == "index.html"
+                    else _validate_asset_bytes(validation_name, old) is None
+                )
+                etag = self.get_etag(key) if valid else None
+                try:
+                    response = self._fetcher(f"{self._base_url}/{request_path}", etag)
+                except (TimeoutError, urllib.error.URLError) as exc:
+                    if _homepage_error_code(exc) != "TIMEOUT":
+                        raise
+                    response = self._fetcher(f"{self._base_url}/{request_path}", etag)
+                if response.status == 304 and valid:
+                    body = old
+                    new_etag = response.etag or etag
+                elif response.status == 200:
+                    body = response.body
+                    new_etag = response.etag
+                    if not (_valid_gucia_homepage(body) if name == "index.html"
+                            else _validate_asset_bytes(validation_name, body) is None):
+                        raise _BundleRejected(f"INVALID_{name}")
+                else:
+                    raise _BundleRejected(f"HTTP_{response.status}")
+                staged[name] = (body, new_etag, old)
+                return body, old
+
+            idx = self._gucia_dir / "index.html"
+            current = "index.html"
+            try:
+                html, old_html = stage(current, "", idx, "gucia:index.html")
+                if only_if_homepage_changed and html == old_html:
+                    return result()
+                parser = _GuciaHomepageParser()
+                parser.feed(html.decode("utf-8"))
+                parser.close()
+                resources = dict(parser.local_resources)
+                if include_map_webp:
+                    resources.setdefault("assets/vendor/leaflet/leaflet.css", "assets/vendor/leaflet/leaflet.css")
+                    resources["assets/map.webp"] = "assets/map.webp"
+                def fetch_resource(item):
+                    name, request_path = item
+                    if name == "assets/map.webp":
+                        return stage(name, request_path, self.get_asset_path("map.webp"), "map.webp")
+                    return stage(name, request_path, self._gucia_dir / name, f"gucia:{name}")
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    futures = {name: pool.submit(fetch_resource, (name, path))
+                               for name, path in resources.items()}
+                    for current, future in futures.items():
+                        future.result()
+            except Exception as exc:
+                code = str(exc) if isinstance(exc, _BundleRejected) else _homepage_error_code(exc)
+                self._homepage_error = ("INVALID_HOMEPAGE" if current == "index.html" and code.startswith("INVALID_") else code)
+                return result(warning=f"Map update rejected: {current} ({self._homepage_error}); existing cache kept.",
+                              offline=isinstance(exc, (OSError, urllib.error.URLError)))
+
+            # Commit only after every required fetch/validation completed; index last.
+            # Keep rollback copies for ordinary write failures, including alias files.
+            writes: dict[Path, bytes] = {}
+            updated: list[str] = []
+            metadata: dict[str, dict[str, object]] = {}
+            for name in [n for n in staged if n != "index.html"] + ["index.html"]:
+                body, etag, old = staged[name]
+                exposed = "map.webp" if name == "assets/map.webp" else name
+                key = "map.webp" if exposed == "map.webp" else f"gucia:{name}"
+                dest = self.get_asset_path("map.webp") if exposed == "map.webp" else self._gucia_dir / name
+                if body != old:
+                    writes[dest] = body
+                    updated.append(exposed)
+                aliases = {
+                    "data.js": "data.js",
+                    "assets/vendor/leaflet/leaflet.js": "leaflet.js",
+                    "assets/vendor/leaflet/leaflet.css": "leaflet.css",
+                }
+                if name in aliases:
+                    alias = aliases[name]
+                    alias_dest = self.get_asset_path(alias)
+                    try:
+                        alias_old = alias_dest.read_bytes()
+                    except OSError:
+                        alias_old = None
+                    if alias_old != body:
+                        writes[alias_dest] = body
+                        if exposed not in updated:
+                            updated.append(exposed)
+                    metadata[alias] = {"etag": etag or f'"{int(now)}-{len(body)}"',
+                                       "updated_at": now, "checked_at": now, "size": len(body)}
+                metadata[key] = {"etag": etag or f'"{int(now)}-{len(body)}"',
+                                 "updated_at": now, "checked_at": now, "size": len(body)}
+
+            with self._index_lock, self._lock:
+                before: dict[Path, bytes | None] = {}
+                written: list[Path] = []
+                old_meta = self._meta.copy()
+                try:
+                    for dest, body in writes.items():
+                        try:
+                            before[dest] = dest.read_bytes()
+                        except FileNotFoundError:
+                            before[dest] = None
+                        self._atomic_write_bytes(dest, body)
+                        written.append(dest)
+                    self._meta.update(metadata)
+                    self._save_meta()
+                except OSError:
+                    self._meta = old_meta
+                    rollback_failed = False
+                    for dest in reversed(written):
+                        try:
+                            if before[dest] is None:
+                                dest.unlink(missing_ok=True)
+                            else:
+                                self._atomic_write_bytes(dest, before[dest])
+                        except OSError:
+                            rollback_failed = True
+                    self._homepage_error = "CACHE_ROLLBACK" if rollback_failed else "CACHE_WRITE"
+                    return result(warning=f"Map cache write failed ({self._homepage_error}).")
+                self._refresh_marker_index()
+                if "map.webp" in updated:
+                    with self._io_lock:
+                        for npz in self._data_dir.glob("map_sift_*.npz"):
+                            npz.unlink(missing_ok=True)
+            return result(updated)
+
     def refresh_gucia_site_index(self) -> list[str]:
-        """Revalidate Gucia index.html and clear stale JS/CSS cache when index.html changes."""
-        idx = self._gucia_dir / "index.html"
-        old_bytes = idx.read_bytes() if idx.exists() else b""
-        new_path = self.get_or_fetch_gucia_file("index.html", revalidate=True)
-        if new_path is None or not new_path.exists():
-            return []
-        new_bytes = new_path.read_bytes()
-        if new_bytes != old_bytes:
-            # Clear top-level cached JS/CSS so updated ?v= scripts are pulled fresh on next load
-            for ext in ("*.js", "*.css"):
-                for f in self._gucia_dir.glob(ext):
-                    if f.name != "data.js":
-                        f.unlink(missing_ok=True)
-            return ["index.html"]
-        return []
+        """Refresh the linked site files as a bundle when the homepage changes."""
+        res = self.refresh_site_bundle(include_map_webp=False, only_if_homepage_changed=True)
+        return ["index.html"] if "index.html" in res.updated_files else []
