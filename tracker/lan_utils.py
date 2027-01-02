@@ -113,11 +113,16 @@ def generate_pair_code() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
-def render_qr_svg(content: str, scale: int = 5, border: int = 2) -> str:
+def render_qr_svg(content: str, scale: int = 5, border: int = 3) -> str:
     qr = segno.make(content, error="m")
     buf = io.BytesIO()
-    qr.save(buf, kind="svg", scale=scale, border=border, xmldecl=False, dark="#111622", light="#f7f4eb")
-    return buf.getvalue().decode("utf-8")
+    # omitsize=True emits a proper viewBox="0 0 N N" so CSS width/height:100% scales
+    # the entire QR cleanly instead of cropping the right/bottom finder squares!
+    qr.save(buf, kind="svg", scale=1, border=border, xmldecl=False, omitsize=True, dark="#111622", light="#f7f4eb")
+    svg = buf.getvalue().decode("utf-8")
+    # Also attach intrinsic pixel width/height alongside viewBox for contexts without CSS sizing.
+    w, h = qr.symbol_size(scale=scale, border=border)
+    return svg.replace("<svg ", f'<svg width="{w}" height="{h}" preserveAspectRatio="xMidYMid meet" ', 1)
 
 
 def render_qr_pil(content: str, scale: int = 6, border: int = 2) -> Image.Image:

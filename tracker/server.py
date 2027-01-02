@@ -862,6 +862,17 @@ def create_app(
             headers={"Content-Type": entry[1], "Cache-Control": "no-cache"},
         )
 
+    async def handle_pair_page(request: web.Request) -> web.Response:
+        pair_html = STATIC_DIR / "pair.html"
+        if pair_html.exists():
+            return web.Response(
+                text=pair_html.read_text(encoding="utf-8"),
+                content_type="text/html",
+                charset="utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
+        return web.Response(status=404, text="pair.html missing")
+
     async def handle_qr_page(request: web.Request) -> web.Response:
         if not _is_loopback(request):
             return web.Response(status=403, text="Loopback only")
@@ -1419,6 +1430,7 @@ def create_app(
     app.router.add_get("/gucia/", handle_gucia_index)
     app.router.add_get("/gucia/{subpath:.+}", handle_gucia_file)
     app.router.add_get("/sp-nav/{filename}", handle_sp_nav_asset)
+    app.router.add_get("/pair", handle_pair_page)
     app.router.add_get("/qr", handle_qr_page)
     app.router.add_get("/mobile/manifest.webmanifest", handle_manifest)
     app.router.add_get("/mobile/icon-192.png", handle_mobile_icon)

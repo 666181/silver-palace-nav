@@ -34,15 +34,16 @@ html, body {
   color: var(--text);
   font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
   font-size: 13.5px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .shell {
-  height: 100%;
+  min-height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 16px 20px 12px;
-  gap: 14px;
+  padding: 14px 18px 10px;
+  gap: 12px;
 }
 
 @media (max-height: 660px), (max-width: 920px) {
@@ -95,10 +96,11 @@ html, body {
 }
 
 .brand-title {
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 700;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.3px;
   color: var(--gold-bright);
+  white-space: nowrap;
 }
 
 .ver-pill {
@@ -158,14 +160,14 @@ html, body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 1.05fr 0.95fr;
-  gap: 14px;
+  grid-template-columns: 1.04fr 0.96fr;
+  gap: 12px;
 }
 
 .col {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   min-height: 0;
 }
 
@@ -173,7 +175,7 @@ html, body {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 16px 18px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
@@ -184,6 +186,7 @@ html, body {
 .card.grow {
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
 }
 
 .card-hero {
@@ -202,10 +205,11 @@ html, body {
 .card-title {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 14.5px;
+  gap: 7px;
+  font-size: 14px;
   font-weight: 700;
   color: var(--text);
+  white-space: nowrap;
 }
 
 .card-title svg {
@@ -579,14 +583,14 @@ select.select-pill:hover {
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 6px;
 }
 
 .stat-item {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding-bottom: 7px;
+  padding-bottom: 5px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   font-size: 12.5px;
 }

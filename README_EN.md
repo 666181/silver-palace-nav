@@ -1,5 +1,10 @@
 # Silver Palace Navigator (PC Secondary Monitor + Wireless Phone Companion)
 
+## v1.5.3 Hotfix (2027-01-02)
+- **Fixed Clipped Mobile QR Code**: Added proper SVG `viewBox` and `preserveAspectRatio` to `render_qr_svg` so the QR code inside the Control Center scales cleanly with all 3 finder squares intact (verified via Chromium render + OpenCV QR decoding).
+- **Fixed Direct `GET /pair` 404**: Added `GET /pair` so phones can open `http://<LAN-IP>:18765/pair` directly for 6-digit manual pairing.
+- **Control Center Layout Polish**: Expanded default window to `1040×760` and enabled vertical scroll so the Diagnostics button and expanded Auto-Mark history list are never clipped.
+
 ## What's new in v1.5.2 (2027-01-02)
 - **Fixed Big-Map Lock Stalls**: Unified the WinRT 7Hz capture buffer so minimap grabs never starve full-screen big-map frames; direct golden player-chevron detection locks on frame 1 without triggering redundant multiscale recalibration storms.
 - **Much Higher Tracking Stability**: Dynamically masks bright white/cyan/red floating UI icons on the minimap ring, expands mount/Pegasus zoom-drift handling (`0.80x–1.35x`), adds a `1.8s` continuous-miss guard against brief animations, and widens outdoor auto-recovery up to `360px`.
